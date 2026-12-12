@@ -17,8 +17,11 @@
 #include <vector>
 
 #include "http.hpp"
+#include "limits.hpp"
 #include "net.hpp"
+#include "prompt.hpp"
 #include "router.hpp"
+#include "usage.hpp"
 
 namespace pg {
 
@@ -31,6 +34,8 @@ struct Config {
     int request_read_timeout_ms = 30000;    // a started request must complete within this
     int keepalive_timeout_ms = 60000;       // idle keep-alive connections are closed after this
     int upstream_idle_timeout_ms = 300000;  // no upstream bytes for this long -> give up
+    std::string tenants_path;                // JSON tenant/limit config; empty = no limits
+    bool inject_stream_usage = true;         // ask upstreams for a usage chunk when metering streams
     bool access_log = true;
 };
 
@@ -86,6 +91,11 @@ private:
         bool keep_alive = false;  // may this client connection be reused after the response?
         std::string request_id;
         Decision decision;
+        RequestInfo info;          // parsed once from the body
+        Tenant* tenant = nullptr;  // set when admitted; settled exactly once
+        uint64_t reserved_tokens = 0;
+        bool admitted = false;
+        UsageSniffer sniffer;
 
         std::string to_upstream;
         std::size_t to_upstream_off = 0;
@@ -129,7 +139,11 @@ private:
     void on_upstream_eof(Session* s);
     void flush_upstream(Session* s);
     void flush_client(Session* s);
-    void respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive);
+    void respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive,
+                       std::vector<http::Header> extra = {});
+    bool admit(Session* s);   // false if a rejection response was sent
+    void settle(Session* s);  // charge the tenant for an admitted request (idempotent)
+    double now_s() const;
     void fail_upstream(Session* s, int code, const std::string& why);
     void finish_request(Session* s);  // response fully delivered
     void sweep_timeouts();
@@ -151,6 +165,8 @@ private:
     std::vector<Upstream> ups_;
     std::vector<net::Endpoint> endpoints_;
     std::unique_ptr<Policy> policy_;
+    Limits limits_;
+    Clock::time_point epoch_ = Clock::now();
 
     std::unordered_map<uint64_t, std::unique_ptr<Session>> sessions_;
     std::vector<std::unique_ptr<Session>> graveyard_;         // freed after each epoll batch

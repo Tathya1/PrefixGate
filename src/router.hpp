@@ -35,7 +35,8 @@ struct Upstream {
 struct RouteContext {
     std::string_view method;
     std::string_view path;
-    std::string_view body;  // raw JSON body
+    std::string_view body;               // raw JSON body
+    const std::string* prompt = nullptr;  // prompt text if the caller already extracted it (saves a parse)
 };
 
 // Why a policy chose what it chose (exposed in /metrics and the access log).

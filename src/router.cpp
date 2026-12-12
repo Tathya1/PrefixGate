@@ -90,7 +90,9 @@ Decision CacheAwarePolicy::pick(const RouteContext& ctx, const std::vector<Upstr
     }
     if (!any) return {};
 
-    const std::string text = extract_prompt_text(ctx.path, ctx.body);
+    std::string extracted;
+    if (!ctx.prompt) extracted = extract_prompt_text(ctx.path, ctx.body);
+    const std::string_view text = ctx.prompt ? std::string_view(*ctx.prompt) : std::string_view(extracted);
     const auto blocks = chain_hash_blocks(text, opts_.block_chars);
     const auto depth = blocks.empty() ? std::vector<uint32_t>(ups.size(), 0) : index_.match(blocks);
     ++clock_;

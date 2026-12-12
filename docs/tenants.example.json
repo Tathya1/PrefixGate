@@ -1,0 +1,9 @@
+{
+  "require_api_key": false,
+  "default_max_tokens": 1024,
+  "default": { "rps": 5, "burst": 10, "max_concurrent": 4, "tokens_per_minute": 100000 },
+  "tenants": [
+    { "name": "acme",    "key": "sk-acme-123",  "rps": 50, "burst": 100, "max_concurrent": 32, "tokens_per_minute": 2000000 },
+    { "name": "student", "key": "sk-student-1", "rps": 1,  "burst": 3,   "max_concurrent": 1,  "tokens_per_minute": 20000 }
+  ]
+}

@@ -153,6 +153,8 @@ class Server:
             writer.write(http_response(400, b'{"error":"bad json"}', "application/json", args.name))
             return
         n = int(req.get("max_tokens", args.tokens))
+        if args.stop_after is not None:  # a real model usually stops (EOS) before max_tokens
+            n = min(n, args.stop_after)
         toks = [f"len={len(body)}"] if req.get("echo_body_len") else [f"tok{i} " for i in range(n)]
         prompt_chars, cached = await self.prefill(req)
         usage = {"prompt_tokens": prompt_chars // 4, "completion_tokens": len(toks),
@@ -208,7 +210,8 @@ async def main():
     ap.add_argument("--block-chars", type=int, default=64)
     ap.add_argument("--cache-blocks", type=int, default=4096, help="prefix cache capacity in blocks")
     ap.add_argument("--tpot-ms", type=float, default=5, help="time per output token")
-    ap.add_argument("--tokens", type=int, default=16)
+    ap.add_argument("--tokens", type=int, default=16, help="output tokens when the request has no max_tokens")
+    ap.add_argument("--stop-after", type=int, default=None, help="stop generating after N tokens (EOS)")
     args = ap.parse_args()
     args.name = args.name or f"mock-{args.port}"
     srv = Server(args)

@@ -8,7 +8,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
 
 ## Steps
 
-- [ ] **1. Tenants and admission control** (`src/limits.{hpp,cpp}`)
+- [x] **1. Tenants and admission control** (`src/limits.{hpp,cpp}`)
   - Tenant identified by `Authorization: Bearer <key>`. Unknown keys get the `default` tenant, or 401 if
     `require_known_keys` is set.
   - Config file `--tenants tenants.json` (format in `docs/tenants.example.json`)
@@ -47,3 +47,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
 ## Status log
 
 - 2026-12-12: plan written.
+- 2026-12-12: step 1 done. `limits.{hpp,cpp}` (token buckets, tenants, reserve/settle), `usage.{hpp,cpp}`
+  (incremental chunked + SSE usage sniffer), request body parsed once (`analyze_request`), gateway injects
+  `stream_options.include_usage` when metering. Unit: 54 tests. Integration: 28 tests (8 new in
+  `test_limits.py`). Mock gained `--stop-after`.

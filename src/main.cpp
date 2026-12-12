@@ -27,6 +27,8 @@ void usage() {
                  "    --balance-abs N               imbalance if max-min in-flight > N ... (32)\n"
                  "    --balance-rel F               ... and max > F * min (1.0001)\n"
                  "  --connect-timeout-ms N  --upstream-idle-timeout-ms N  --keepalive-timeout-ms N\n"
+                 "  --tenants FILE                  per-tenant rate/concurrency/token limits (JSON)\n"
+                 "  --no-inject-usage               don't add stream_options.include_usage upstream\n"
                  "  --seed N                        RNG seed for p2c\n"
                  "  --quiet                         no access log\n");
 }
@@ -64,6 +66,10 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(std::strtoul(need("--balance-abs").c_str(), nullptr, 10));
         } else if (a == "--balance-rel") {
             cfg.policy.cache.balance_rel_threshold = std::strtod(need("--balance-rel").c_str(), nullptr);
+        } else if (a == "--tenants") {
+            cfg.tenants_path = need("--tenants");
+        } else if (a == "--no-inject-usage") {
+            cfg.inject_stream_usage = false;
         } else if (a == "--seed") {
             cfg.policy.seed = std::strtoull(need("--seed").c_str(), nullptr, 10);
         } else if (a == "--keepalive-timeout-ms") {

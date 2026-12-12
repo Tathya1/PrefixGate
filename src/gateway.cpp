@@ -4,7 +4,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <sstream>
@@ -95,6 +97,11 @@ bool Gateway::init(std::string& err) {
     if (!policy_) {
         err = "unknown policy: " + cfg_.policy.name;
         return false;
+    }
+    if (!cfg_.tenants_path.empty()) {
+        if (!limits_.load_file(cfg_.tenants_path, err)) return false;
+    } else {
+        limits_.use_unlimited(now_s());
     }
     for (const auto& u : cfg_.upstreams) {
         Upstream up;
@@ -259,15 +266,73 @@ void Gateway::handle_request(Session* s) {
         respond_local(s, 200, path == "/healthz" ? std::string("{\"status\":\"ok\"}") : metrics_json(), true);
         return;
     }
+    if (s->req.method == "POST") s->info = analyze_request(path, s->req.body);
+    if (!admit(s)) return;
     dispatch(s);
 }
 
-void Gateway::respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive) {
+double Gateway::now_s() const {
+    return std::chrono::duration<double>(Clock::now() - epoch_).count();
+}
+
+bool Gateway::admit(Session* s) {
+    auto auth = s->req.header("authorization");
+    Admission a = s->info.is_generation
+                      ? limits_.admit(auth, estimate_tokens(s->info.prompt.size()), s->info.max_tokens, now_s())
+                      : limits_.admit_plain(auth, now_s());
+    if (a.reject != Reject::kNone) {
+        std::vector<http::Header> extra;
+        int code = 429;
+        const char* type = "rate_limit_exceeded";
+        switch (a.reject) {
+            case Reject::kUnauthorized: code = 401; type = "invalid_api_key"; break;
+            case Reject::kTooLarge: type = "request_too_large"; break;
+            case Reject::kTokens: type = "tokens_rate_limit_exceeded"; break;
+            case Reject::kConcurrency: type = "concurrency_limit_exceeded"; break;
+            default: break;
+        }
+        if (a.reject != Reject::kUnauthorized && a.reject != Reject::kTooLarge) {
+            long secs = static_cast<long>(std::ceil(std::max(a.retry_after_s, 0.001)));
+            extra.push_back({"Retry-After", std::to_string(secs)});
+        }
+        respond_local(s, code, error_json(type, a.message), true, std::move(extra));
+        return false;
+    }
+    s->tenant = a.tenant;
+    s->reserved_tokens = a.reserved;
+    s->admitted = true;
+    // Metering a stream needs the upstream's usage chunk; ask for it if the client did not.
+    if (limits_.enabled() && cfg_.inject_stream_usage && s->info.stream && !s->info.include_usage) {
+        std::string body = with_stream_usage(s->req.body);
+        if (!body.empty()) s->req.body = std::move(body);
+    }
+    return true;
+}
+
+void Gateway::settle(Session* s) {
+    if (!s->admitted) return;
+    s->admitted = false;
+    uint64_t charge = 0;
+    bool estimated = false;
+    if (s->sniffer.usage()) {
+        charge = s->sniffer.usage()->total();  // what the model server reported
+    } else if (!s->up_head_done || s->status_sent >= 400) {
+        charge = 0;  // the model never produced a response for this request
+    } else {
+        // Streamed without a usage chunk, or cancelled mid-stream: estimate from what was seen.
+        charge = estimate_tokens(s->info.prompt.size()) + s->sniffer.content_events();
+        estimated = true;
+    }
+    limits_.settle(s->tenant, s->reserved_tokens, charge, estimated, now_s());
+}
+
+void Gateway::respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive,
+                            std::vector<http::Header> extra) {
     ++responses_local_;
     if (!allow_keep_alive) s->keep_alive = false;
     s->phase = Phase::kResponding;
     s->status_sent = code;
-    std::vector<http::Header> extra{{"X-Request-Id", s->request_id.empty() ? "-" : s->request_id}};
+    extra.push_back({"X-Request-Id", s->request_id.empty() ? "-" : s->request_id});
     s->to_client = http::make_json_response(code, json, extra, s->keep_alive);
     s->to_client_off = 0;
     s->close_after_flush = true;  // "this response ends after the flush"; finish_request decides reuse
@@ -303,6 +368,7 @@ void Gateway::flush_client(Session* s) {
 }
 
 void Gateway::finish_request(Session* s) {
+    settle(s);
     log_request(s);
     close_upstream(s);
     ++s->requests_served;
@@ -329,7 +395,7 @@ void Gateway::finish_request(Session* s) {
 // ---------------------------------------------------------------- upstream side
 
 void Gateway::dispatch(Session* s) {
-    RouteContext ctx{s->req.method, s->req.target, s->req.body};
+    RouteContext ctx{s->req.method, s->req.target, s->req.body, s->info.is_generation ? &s->info.prompt : nullptr};
     s->decision = policy_->pick(ctx, ups_);
     int idx = s->decision.upstream;
     if (idx < 0) {
@@ -512,6 +578,7 @@ void Gateway::read_upstream(Session* s) {
 
 void Gateway::on_upstream_body(Session* s, std::string_view data) {
     s->body_seen += data.size();
+    if (s->sniffer.active()) s->sniffer.feed(data);  // a copy for metering; the relay is untouched
     if (s->framing == Framing::kChunked) {
         s->chunk_tail.append(data);
         if (s->chunk_tail.size() > 5) s->chunk_tail.erase(0, s->chunk_tail.size() - 5);
@@ -533,6 +600,7 @@ void Gateway::on_upstream_eof(Session* s) {
         return;
     }
     s->up_eof = true;
+    s->sniffer.finish();
     close_upstream(s);  // the upstream's job is done; free its socket now
     // Only reuse the client connection if the response body is provably complete.
     switch (s->framing) {
@@ -554,8 +622,11 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
     // Work out how the body is delimited (RFC 9112 §6.3).
     std::optional<uint64_t> clen;
     bool chunked = false;
+    bool event_stream = false;
     for (const auto& hd : h.headers) {
         if (http::iequals(hd.name, "transfer-encoding") && header_has_token(hd.value, "chunked")) chunked = true;
+        if (http::iequals(hd.name, "content-type") && hd.value.find("text/event-stream") != std::string::npos)
+            event_stream = true;
         if (http::iequals(hd.name, "content-length")) {
             try {
                 clen = std::stoull(hd.value);
@@ -582,6 +653,7 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
             s.keep_alive = false;
         }
     }
+    if (s.admitted && s.framing != Framing::kNoBody && h.status < 400) s.sniffer.begin(chunked, event_stream);
 
     std::string out;
     out.reserve(320);
@@ -674,6 +746,7 @@ void Gateway::close_upstream(Session* s) {
 void Gateway::close_session(Session* s) {
     if (s->dead) return;
     s->dead = true;
+    settle(s);
     if (s->have_request && !s->req.method.empty()) log_request(s);
     if (s->cfd >= 0) {
         ::epoll_ctl(epfd_, EPOLL_CTL_DEL, s->cfd, nullptr);
@@ -708,6 +781,7 @@ std::string Gateway::metrics_json() const {
       << ",\"open_sessions\":" << sessions_.size() << ",\"policy\":\"" << policy_->name() << "\"";
     auto extra = policy_->metrics_fields();
     if (!extra.empty()) o << ',' << extra;
+    if (limits_.enabled()) o << ',' << limits_.metrics_fields();
     o << ",\"upstreams\":[";
     for (std::size_t i = 0; i < ups_.size(); ++i) {
         const auto& u = ups_[i];
