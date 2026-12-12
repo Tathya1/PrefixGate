@@ -49,8 +49,8 @@ inline void fail(const char* file, int line, const std::string& msg) {
 
 #define CHECK_EQ(a, b)                                                                    \
     do {                                                                                  \
-        auto&& _va = (a);                                                                 \
-        auto&& _vb = (b);                                                                 \
+        const auto _va = (a); /* copy: (a) may refer into a temporary */              \
+        const auto _vb = (b);                                                             \
         if (!(_va == _vb)) {                                                              \
             std::ostringstream _os;                                                       \
             _os << "CHECK_EQ(" #a ", " #b "): " << _va << " != " << _vb;                  \

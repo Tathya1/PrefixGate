@@ -24,16 +24,25 @@ endif()
 
 add_library(pgcore STATIC
   src/http.cpp
+  src/prefix_index.cpp
+  src/prompt.cpp
   src/router.cpp
   src/net.cpp
   src/gateway.cpp)
 target_include_directories(pgcore PUBLIC src)
+# Vendored nlohmann/json 3.11.3 (MIT), as a system include so its warnings don't trip -Werror.
+target_include_directories(pgcore SYSTEM PUBLIC third_party)
 
 add_executable(prefixgate src/main.cpp)
 target_link_libraries(prefixgate PRIVATE pgcore)
 
 enable_testing()
-add_executable(unit_tests tests/unit/test_main.cpp tests/unit/test_http.cpp tests/unit/test_router.cpp)
+add_executable(unit_tests
+  tests/unit/test_main.cpp
+  tests/unit/test_http.cpp
+  tests/unit/test_router.cpp
+  tests/unit/test_prefix_index.cpp
+  tests/unit/test_prompt.cpp)
 target_link_libraries(unit_tests PRIVATE pgcore)
 add_test(NAME unit COMMAND unit_tests)
 
