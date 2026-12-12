@@ -1,0 +1,49 @@
+# Milestone 3 plan: reliability layer
+
+Working checklist. Each item is committed and pushed separately, with tests and CI green, before the next
+one starts. A new session resumes from the first unchecked item.
+
+The behaviour follows what production payment and LLM APIs do: Stripe's idempotency keys and rate
+limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking and outlier detection.
+
+## Steps
+
+- [ ] **1. Tenants and admission control** (`src/limits.{hpp,cpp}`)
+  - Tenant identified by `Authorization: Bearer <key>`. Unknown keys get the `default` tenant, or 401 if
+    `require_known_keys` is set.
+  - Config file `--tenants tenants.json` (format in `docs/tenants.example.json`)
+  - Per tenant: request-rate token bucket (`rps`, `burst`), concurrency limit (`max_concurrent`),
+    LLM-token budget per minute (`tokens_per_minute`)
+  - Token budget is **reserve then settle**, like card authorisation and capture. At admission, reserve
+    `prompt_estimate + max_tokens`; when the response ends, settle with the actual usage reported
+    by the upstream (`usage` in the JSON body or the final SSE chunk), and release the difference.
+  - Rejections: 429 with `Retry-After` and an OpenAI-style error body. Counters in `/metrics`.
+- [ ] **2. Health checking and outlier ejection**
+  - Active: periodic non-blocking `GET /health` per upstream. `unhealthy_threshold` failures mark an upstream
+    down and `healthy_threshold` successes bring it back.
+  - Passive: consecutive connect failures eject an upstream for an exponentially growing period.
+  - Going down clears its entries in the prefix index (`Policy::upstream_reset`).
+- [ ] **3. Retries before the first byte**
+  - Connect failures are always retried on another upstream (the request never left the gateway).
+  - Failures after the request was sent are retried only when the request carries an `Idempotency-Key`.
+  - Bounded attempts, never the same upstream twice, never after a byte reached the client.
+- [ ] **4. Idempotency keys** (Stripe semantics, scoped per tenant)
+  - First request with a key runs. A concurrent duplicate gets 409. A completed key replays the stored
+    response with `Idempotent-Replayed: true`. The same key with a different body gets 422. Keys expire
+    after a TTL; stored responses are capped in size.
+- [ ] **5. Write-ahead log and double-entry token ledger** (`src/wal.{hpp,cpp}`, `src/ledger.{hpp,cpp}`)
+  - Append-only log: `[u32 len][u32 crc32c][u8 type][payload]`. Group commit: one `fdatasync` per event-loop
+    batch, and responses that depend on durability are released only after it.
+  - Ledger: every movement is a transaction whose postings sum to zero (tenant usage ↔ upstream
+    capacity). Balances are derived from the log, never stored.
+  - Recovery: replay on start, stop at the first bad CRC or torn tail, and truncate there.
+    Idempotency results are persisted too, so a replay after a crash is never billed twice.
+  - `GET /v1/usage` (tenant's own balance) and `ledger_imbalance` in `/metrics` (must be 0)
+- [ ] **6. Fault-injection tests**
+  - `kill -9` the gateway under load, restart, and check: ledger balances to zero, no request billed twice,
+    idempotent retries after the crash replay instead of re-running. Torn-tail and bit-flip WAL recovery.
+- [ ] **7. Docs**: DESIGN sections, README, results
+
+## Status log
+
+- 2026-12-12: plan written.
