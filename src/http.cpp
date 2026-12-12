@@ -208,7 +208,8 @@ std::string status_reason(int code) {
     }
 }
 
-std::string make_json_response(int code, std::string_view json_body, const std::vector<Header>& extra) {
+std::string make_json_response(int code, std::string_view json_body, const std::vector<Header>& extra,
+                               bool keep_alive) {
     std::string out;
     out.reserve(128 + json_body.size());
     out += "HTTP/1.1 ";
@@ -217,7 +218,7 @@ std::string make_json_response(int code, std::string_view json_body, const std::
     out += status_reason(code);
     out += "\r\nContent-Type: application/json\r\nContent-Length: ";
     out += std::to_string(json_body.size());
-    out += "\r\nConnection: close\r\n";
+    out += keep_alive ? "\r\nConnection: keep-alive\r\n" : "\r\nConnection: close\r\n";
     for (const auto& h : extra) {
         out += h.name;
         out += ": ";

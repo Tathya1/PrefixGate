@@ -14,10 +14,11 @@ namespace {
 
 constexpr std::size_t kReadChunk = 64 * 1024;
 constexpr std::size_t kClientHighWater = 1 << 20;  // pause upstream reads above 1 MiB pending
+constexpr std::size_t kMaxPipelined = http::kMaxHeaderBytes + http::kMaxBodyBytes;
 constexpr int kEpollBatch = 256;
 
-uint32_t kClientEvents = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
-uint32_t kUpstreamEvents = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+constexpr uint32_t kClientEvents = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+constexpr uint32_t kUpstreamEvents = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
 
 long ms_between(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
     return static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count());
@@ -47,7 +48,29 @@ std::string json_escape(std::string_view s) {
 }
 
 std::string error_json(std::string_view type, std::string_view msg) {
-    return std::string("{\"error\":{\"type\":\"") + std::string(type) + "\",\"message\":\"" + json_escape(msg) + "\"}}";
+    return std::string("{\"error\":{\"type\":\"") + std::string(type) + "\",\"message\":\"" + json_escape(msg) +
+           "\"}}";
+}
+
+std::string fmt_rate(double r) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%.3f", r);
+    return buf;
+}
+
+bool header_has_token(std::string_view value, std::string_view token) {
+    // "gzip, chunked" contains "chunked"
+    std::size_t pos = 0;
+    while (pos <= value.size()) {
+        auto comma = value.find(',', pos);
+        auto part = value.substr(pos, comma == std::string_view::npos ? std::string_view::npos : comma - pos);
+        while (!part.empty() && part.front() == ' ') part.remove_prefix(1);
+        while (!part.empty() && part.back() == ' ') part.remove_suffix(1);
+        if (http::iequals(part, token)) return true;
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    return false;
 }
 
 }  // namespace
@@ -68,9 +91,9 @@ bool Gateway::init(std::string& err) {
         err = "at least one --upstream is required";
         return false;
     }
-    policy_ = make_policy(cfg_.policy);
+    policy_ = make_policy(cfg_.policy, cfg_.upstreams.size());
     if (!policy_) {
-        err = "unknown policy: " + cfg_.policy;
+        err = "unknown policy: " + cfg_.policy.name;
         return false;
     }
     for (const auto& u : cfg_.upstreams) {
@@ -131,14 +154,17 @@ int Gateway::run() {
                     if (!h->session->dead) on_client(h->session, events[i].events);
                     break;
                 case Kind::kUpstream:
-                    if (!h->session->dead) on_upstream(h->session, events[i].events);
+                    if (!h->stale && !h->session->dead) on_upstream(h->session, events[i].events);
                     break;
             }
         }
-        graveyard_.clear();  // safe: no epoll event of this batch still points at these
+        // Safe: no event of this batch is processed after this point.
+        handle_graveyard_.clear();
+        graveyard_.clear();
         auto now = Clock::now();
         if (ms_between(last_sweep, now) >= 100) {
             sweep_timeouts();
+            handle_graveyard_.clear();
             graveyard_.clear();
             last_sweep = now;
         }
@@ -163,7 +189,6 @@ void Gateway::on_accept() {
         s->id = next_id_++;
         s->cfd = fd;
         s->client_handle.session = s.get();
-        s->upstream_handle.session = s.get();
         s->client_ip = net::peer_ip(fd);
         s->started = s->last_activity = Clock::now();
         epoll_event ev{};
@@ -173,6 +198,7 @@ void Gateway::on_accept() {
             ::close(fd);
             continue;
         }
+        ++connections_total_;
         sessions_.emplace(s->id, std::move(s));
     }
 }
@@ -191,15 +217,19 @@ void Gateway::read_client(Session* s) {
         ssize_t n = ::recv(s->cfd, buf, sizeof(buf), 0);
         if (n > 0) {
             s->last_activity = Clock::now();
-            if (s->phase == Phase::kReadRequest) s->in.append(buf, static_cast<std::size_t>(n));
-            // After the request is complete, extra bytes (pipelining) are ignored: one request per connection.
+            // While a response is in flight the bytes belong to the next (pipelined) request.
+            if (s->in.size() + static_cast<std::size_t>(n) > kMaxPipelined) {
+                close_session(s);
+                return;
+            }
+            s->in.append(buf, static_cast<std::size_t>(n));
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
         if (n < 0 && errno == EINTR) continue;
         // Peer closed (n == 0) or reset the connection (ECONNRESET: it closed with unread data, so the
-        // kernel sent RST). Before the request is complete this is just a dropped connection; after
-        // dispatch it means the user cancelled, so we tear down the upstream too and free the model slot.
+        // kernel sent RST). Between requests this is a normal close; while the upstream is working it
+        // means the user cancelled, so we tear down the upstream too and free the model slot.
         if (s->phase == Phase::kConnecting || s->phase == Phase::kProxying) ++client_cancels_;
         close_session(s);
         return;
@@ -208,33 +238,39 @@ void Gateway::read_client(Session* s) {
 }
 
 void Gateway::handle_request(Session* s) {
+    if (s->in.empty()) return;
+    if (!s->have_request) s->started = Clock::now();  // request timer starts with its first byte
+    s->have_request = true;
     auto r = http::parse_request(s->in, s->req);
     if (r.status == http::ParseStatus::kIncomplete) return;
     if (r.status == http::ParseStatus::kError) {
-        respond_local(s, r.error_code, error_json("invalid_request", r.error));
+        respond_local(s, r.error_code, error_json("invalid_request", r.error), /*allow_keep_alive=*/false);
         return;
     }
     ++requests_total_;
-    s->in.clear();
-    s->in.shrink_to_fit();
+    if (s->requests_served > 0) ++keepalive_reuses_;
+    s->in.erase(0, r.consumed);
+    s->keep_alive = s->req.keep_alive();
     auto rid = s->req.header("x-request-id");
-    s->request_id = rid ? std::string(*rid) : ("pg-" + std::to_string(s->id));
+    s->request_id = rid ? std::string(*rid) : ("pg-" + std::to_string(s->id) + "-" + std::to_string(s->requests_served));
 
     const auto& path = s->req.target;
     if (s->req.method == "GET" && (path == "/healthz" || path == "/metrics")) {
-        respond_local(s, 200, path == "/healthz" ? std::string("{\"status\":\"ok\"}") : metrics_json());
+        respond_local(s, 200, path == "/healthz" ? std::string("{\"status\":\"ok\"}") : metrics_json(), true);
         return;
     }
     dispatch(s);
 }
 
-void Gateway::respond_local(Session* s, int code, const std::string& json) {
+void Gateway::respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive) {
     ++responses_local_;
+    if (!allow_keep_alive) s->keep_alive = false;
     s->phase = Phase::kResponding;
     s->status_sent = code;
-    s->to_client = http::make_json_response(code, json, {{"X-Request-Id", s->request_id.empty() ? "-" : s->request_id}});
+    std::vector<http::Header> extra{{"X-Request-Id", s->request_id.empty() ? "-" : s->request_id}};
+    s->to_client = http::make_json_response(code, json, extra, s->keep_alive);
     s->to_client_off = 0;
-    s->close_after_flush = true;
+    s->close_after_flush = true;  // "this response ends after the flush"; finish_request decides reuse
     flush_client(s);
 }
 
@@ -256,8 +292,8 @@ void Gateway::flush_client(Session* s) {
     }
     s->to_client.clear();
     s->to_client_off = 0;
-    if (s->close_after_flush || (s->phase == Phase::kProxying && s->up_eof)) {
-        close_session(s);
+    if ((s->phase == Phase::kResponding && s->close_after_flush) || (s->phase == Phase::kProxying && s->up_eof)) {
+        finish_request(s);
         return;
     }
     if (s->upstream_paused) {  // client caught up: resume draining the upstream
@@ -266,20 +302,46 @@ void Gateway::flush_client(Session* s) {
     }
 }
 
+void Gateway::finish_request(Session* s) {
+    log_request(s);
+    close_upstream(s);
+    ++s->requests_served;
+    s->have_request = false;  // already logged
+    if (!s->keep_alive) {
+        close_session(s);
+        return;
+    }
+    // Reset per-request state; keep the connection and anything already buffered from the client.
+    std::string pending = std::move(s->in);
+    uint32_t served = s->requests_served;
+    Session fresh;
+    fresh.id = s->id;
+    fresh.cfd = s->cfd;
+    fresh.client_handle = s->client_handle;
+    fresh.client_ip = std::move(s->client_ip);
+    fresh.requests_served = served;
+    fresh.in = std::move(pending);
+    fresh.started = fresh.last_activity = Clock::now();
+    *s = std::move(fresh);
+    handle_request(s);  // a pipelined request may already be complete
+}
+
 // ---------------------------------------------------------------- upstream side
 
 void Gateway::dispatch(Session* s) {
     RouteContext ctx{s->req.method, s->req.target, s->req.body};
-    int idx = policy_->pick(ctx, ups_);
+    s->decision = policy_->pick(ctx, ups_);
+    int idx = s->decision.upstream;
     if (idx < 0) {
         ++upstream_errors_;
-        respond_local(s, 503, error_json("no_upstream", "no healthy upstream available"));
+        respond_local(s, 503, error_json("no_upstream", "no healthy upstream available"), true);
         return;
     }
     s->upstream_idx = idx;
     Upstream& up = ups_[static_cast<std::size_t>(idx)];
     ++up.inflight;
     ++up.requests;
+    s->holds_slot = true;
 
     std::string err;
     bool in_progress = false;
@@ -289,6 +351,7 @@ void Gateway::dispatch(Session* s) {
         return;
     }
     s->ufd = fd;
+    s->upstream_handle = std::make_unique<Handle>(Handle{Kind::kUpstream, s, false});
     s->to_upstream = build_upstream_request(*s);
     s->to_upstream_off = 0;
     s->req.body.clear();
@@ -297,7 +360,7 @@ void Gateway::dispatch(Session* s) {
     s->last_activity = Clock::now();
     epoll_event ev{};
     ev.events = kUpstreamEvents;
-    ev.data.ptr = &s->upstream_handle;
+    ev.data.ptr = s->upstream_handle.get();
     if (::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) < 0) {
         fail_upstream(s, 502, std::string("epoll_ctl(upstream): ") + std::strerror(errno));
         return;
@@ -316,8 +379,10 @@ std::string Gateway::build_upstream_request(const Session& s) const {
     out += up.name;
     out += "\r\n";
     for (const auto& h : s.req.headers) {
+        // Expect: 100-continue is answered by us (we already hold the body); forwarding it would make the
+        // upstream send an interim 100 response that this relay would mistake for the final one.
         if (http::is_hop_by_hop(h.name) || http::iequals(h.name, "host") || http::iequals(h.name, "content-length") ||
-            http::iequals(h.name, "x-request-id"))
+            http::iequals(h.name, "x-request-id") || http::iequals(h.name, "expect"))
             continue;
         out += h.name;
         out += ": ";
@@ -337,25 +402,22 @@ std::string Gateway::build_upstream_request(const Session& s) const {
 
 void Gateway::on_upstream(Session* s, uint32_t events) {
     if (s->phase == Phase::kConnecting) {
-        if (events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) {
-            int soerr = 0;
-            socklen_t len = sizeof(soerr);
-            ::getsockopt(s->ufd, SOL_SOCKET, SO_ERROR, &soerr, &len);
-            if (soerr != 0) {
-                fail_upstream(s, 502,
-                              "connect to " + ups_[static_cast<std::size_t>(s->upstream_idx)].name +
-                                  " failed: " + std::strerror(soerr));
-                return;
-            }
-            upstream_connected(s);
-            if (s->dead) return;
-        } else {
+        if (!(events & (EPOLLOUT | EPOLLERR | EPOLLHUP))) return;
+        int soerr = 0;
+        socklen_t len = sizeof(soerr);
+        ::getsockopt(s->ufd, SOL_SOCKET, SO_ERROR, &soerr, &len);
+        if (soerr != 0) {
+            fail_upstream(s, 502,
+                          "connect to " + ups_[static_cast<std::size_t>(s->upstream_idx)].name +
+                              " failed: " + std::strerror(soerr));
             return;
         }
+        upstream_connected(s);
+        if (s->dead || s->ufd < 0) return;
     }
     if (events & EPOLLOUT) {
         flush_upstream(s);
-        if (s->dead) return;
+        if (s->dead || s->ufd < 0) return;
     }
     if (events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) read_upstream(s);
 }
@@ -388,7 +450,7 @@ void Gateway::flush_upstream(Session* s) {
 
 void Gateway::read_upstream(Session* s) {
     char buf[kReadChunk];
-    for (;;) {
+    while (s->ufd >= 0) {
         if (s->to_client.size() - s->to_client_off > kClientHighWater) {
             s->upstream_paused = true;  // resume from flush_client once the client drains
             return;
@@ -417,26 +479,21 @@ void Gateway::read_upstream(Session* s) {
                     return;
                 }
                 s->up_head_done = true;
-                s->up_status = head.status;
                 s->status_sent = head.status;
                 s->to_client += rewrite_response_head(*s, head);
-                s->to_client.append(s->up_head, end, std::string::npos);
+                std::string rest = s->up_head.substr(end);
                 s->up_head.clear();
                 s->up_head.shrink_to_fit();
+                if (!rest.empty()) on_upstream_body(s, rest);
             } else {
-                s->to_client.append(chunk);
+                on_upstream_body(s, chunk);
             }
             flush_client(s);
             if (s->dead) return;
             continue;
         }
         if (n == 0) {
-            s->up_eof = true;
-            if (!s->up_head_done) {
-                fail_upstream(s, 502, "upstream closed before sending a response");
-                return;
-            }
-            flush_client(s);  // closes the session once everything is delivered
+            on_upstream_eof(s);
             return;
         }
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
@@ -453,16 +510,88 @@ void Gateway::read_upstream(Session* s) {
     }
 }
 
-std::string Gateway::rewrite_response_head(const Session& s, const http::ResponseHead& h) const {
+void Gateway::on_upstream_body(Session* s, std::string_view data) {
+    s->body_seen += data.size();
+    if (s->framing == Framing::kChunked) {
+        s->chunk_tail.append(data);
+        if (s->chunk_tail.size() > 5) s->chunk_tail.erase(0, s->chunk_tail.size() - 5);
+    }
+    if (s->reframe_chunked) {
+        char hex[20];
+        std::snprintf(hex, sizeof(hex), "%zx\r\n", data.size());
+        s->to_client += hex;
+        s->to_client.append(data);
+        s->to_client += "\r\n";
+    } else {
+        s->to_client.append(data);
+    }
+}
+
+void Gateway::on_upstream_eof(Session* s) {
+    if (!s->up_head_done) {
+        fail_upstream(s, 502, "upstream closed before sending a response");
+        return;
+    }
+    s->up_eof = true;
+    close_upstream(s);  // the upstream's job is done; free its socket now
+    // Only reuse the client connection if the response body is provably complete.
+    switch (s->framing) {
+        case Framing::kNoBody: break;
+        case Framing::kLength:
+            if (s->body_seen != s->body_expected) s->keep_alive = false;  // truncated upstream response
+            break;
+        case Framing::kChunked:
+            if (s->chunk_tail != "0\r\n\r\n") s->keep_alive = false;  // truncated (or uses trailers)
+            break;
+        case Framing::kClose:
+            if (s->reframe_chunked) s->to_client += "0\r\n\r\n";
+            break;
+    }
+    flush_client(s);  // finishes the request once everything is delivered
+}
+
+std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead& h) {
+    // Work out how the body is delimited (RFC 9112 §6.3).
+    std::optional<uint64_t> clen;
+    bool chunked = false;
+    for (const auto& hd : h.headers) {
+        if (http::iequals(hd.name, "transfer-encoding") && header_has_token(hd.value, "chunked")) chunked = true;
+        if (http::iequals(hd.name, "content-length")) {
+            try {
+                clen = std::stoull(hd.value);
+            } catch (...) {
+                clen.reset();
+            }
+        }
+    }
+    const bool no_body = s.req.method == "HEAD" || h.status == 204 || h.status == 304 || (h.status >= 100 && h.status < 200);
+    if (no_body) {
+        s.framing = Framing::kNoBody;
+    } else if (chunked) {
+        s.framing = Framing::kChunked;
+    } else if (clen) {
+        s.framing = Framing::kLength;
+        s.body_expected = *clen;
+    } else {
+        s.framing = Framing::kClose;
+        // The body ends when the upstream closes. To keep the client connection, re-frame it as chunked
+        // (HTTP/1.1 clients only); otherwise the client connection must close too.
+        if (s.keep_alive && s.req.version == "HTTP/1.1") {
+            s.reframe_chunked = true;
+        } else {
+            s.keep_alive = false;
+        }
+    }
+
     std::string out;
-    out.reserve(256);
+    out.reserve(320);
     out += "HTTP/1.1 ";
     out += std::to_string(h.status);
     out += ' ';
     out += h.reason.empty() ? http::status_reason(h.status) : h.reason;
     out += "\r\n";
     for (const auto& hd : h.headers) {
-        // Transfer-Encoding stays: we relay the body bytes untouched, so chunk framing must be preserved.
+        // Transfer-Encoding stays: the body bytes are relayed untouched, so chunk framing must be preserved.
         if (http::iequals(hd.name, "connection") || http::iequals(hd.name, "keep-alive") ||
             http::iequals(hd.name, "proxy-connection"))
             continue;
@@ -471,41 +600,43 @@ std::string Gateway::rewrite_response_head(const Session& s, const http::Respons
         out += hd.value;
         out += "\r\n";
     }
+    if (s.reframe_chunked) out += "Transfer-Encoding: chunked\r\n";
     out += "X-PrefixGate-Upstream: ";
     out += ups_[static_cast<std::size_t>(s.upstream_idx)].name;
+    out += "\r\nX-PrefixGate-Route: ";
+    out += to_string(s.decision.reason);
+    out += "\r\nX-PrefixGate-Match: ";
+    out += fmt_rate(s.decision.match_rate);
     out += "\r\nX-Request-Id: ";
     out += s.request_id;
-    out += "\r\nConnection: close\r\n\r\n";
+    out += s.keep_alive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n";
     return out;
 }
 
 void Gateway::fail_upstream(Session* s, int code, const std::string& why) {
     ++upstream_errors_;
     if (s->upstream_idx >= 0) ++ups_[static_cast<std::size_t>(s->upstream_idx)].failures;
-    if (s->ufd >= 0) {
-        ::epoll_ctl(epfd_, EPOLL_CTL_DEL, s->ufd, nullptr);
-        ::close(s->ufd);
-        s->ufd = -1;
-    }
+    close_upstream(s);
     if (s->bytes_to_client > 0 || s->up_head_done) {  // response already started: can only cut it
         close_session(s);
         return;
     }
     // Retries before the first byte belong to milestone 3 (needs idempotency keys to be safe).
-    respond_local(s, code, error_json("upstream_error", why));
+    respond_local(s, code, error_json("upstream_error", why), /*allow_keep_alive=*/true);
 }
 
 // ---------------------------------------------------------------- housekeeping
 
 void Gateway::sweep_timeouts() {
     auto now = Clock::now();
-    std::vector<Session*> expired_read, expired_connect, expired_idle;
+    std::vector<Session*> expired_close, expired_connect, expired_idle;
     for (auto& [id, sp] : sessions_) {
         Session* s = sp.get();
         long idle = ms_between(s->last_activity, now);
         switch (s->phase) {
             case Phase::kReadRequest:
-                if (idle > cfg_.request_read_timeout_ms) expired_read.push_back(s);
+                if (idle > (s->in.empty() ? cfg_.keepalive_timeout_ms : cfg_.request_read_timeout_ms))
+                    expired_close.push_back(s);
                 break;
             case Phase::kConnecting:
                 if (idle > cfg_.connect_timeout_ms) expired_connect.push_back(s);
@@ -514,39 +645,42 @@ void Gateway::sweep_timeouts() {
                 if (idle > cfg_.upstream_idle_timeout_ms) expired_idle.push_back(s);
                 break;
             case Phase::kResponding:
-                if (idle > cfg_.request_read_timeout_ms) expired_read.push_back(s);
+                if (idle > cfg_.request_read_timeout_ms) expired_close.push_back(s);
                 break;
         }
     }
-    for (Session* s : expired_read) close_session(s);
+    for (Session* s : expired_close) close_session(s);
     for (Session* s : expired_connect) fail_upstream(s, 504, "connect timeout");
     for (Session* s : expired_idle) fail_upstream(s, 504, "upstream idle timeout");
+}
+
+void Gateway::close_upstream(Session* s) {
+    if (s->ufd >= 0) {
+        ::epoll_ctl(epfd_, EPOLL_CTL_DEL, s->ufd, nullptr);
+        ::close(s->ufd);
+        s->ufd = -1;
+    }
+    if (s->upstream_handle) {
+        s->upstream_handle->stale = true;
+        handle_graveyard_.push_back(std::move(s->upstream_handle));
+    }
+    if (s->holds_slot) {
+        auto& up = ups_[static_cast<std::size_t>(s->upstream_idx)];
+        if (up.inflight > 0) --up.inflight;
+        s->holds_slot = false;
+    }
 }
 
 void Gateway::close_session(Session* s) {
     if (s->dead) return;
     s->dead = true;
+    if (s->have_request && !s->req.method.empty()) log_request(s);
     if (s->cfd >= 0) {
         ::epoll_ctl(epfd_, EPOLL_CTL_DEL, s->cfd, nullptr);
         ::close(s->cfd);
+        s->cfd = -1;
     }
-    if (s->ufd >= 0) {
-        ::epoll_ctl(epfd_, EPOLL_CTL_DEL, s->ufd, nullptr);
-        ::close(s->ufd);
-    }
-    if (s->upstream_idx >= 0) {
-        auto& up = ups_[static_cast<std::size_t>(s->upstream_idx)];
-        if (up.inflight > 0) --up.inflight;
-    }
-    if (cfg_.access_log && !s->req.method.empty()) {
-        auto now = Clock::now();
-        long total = ms_between(s->started, now);
-        long ttfb = s->got_first_byte ? ms_between(s->started, s->first_byte) : -1;
-        std::fprintf(stderr, "%s %s %s -> %s status=%d bytes=%llu ttfb_ms=%ld total_ms=%ld\n", s->request_id.c_str(),
-                     s->req.method.c_str(), s->req.target.c_str(),
-                     s->upstream_idx >= 0 ? ups_[static_cast<std::size_t>(s->upstream_idx)].name.c_str() : "local",
-                     s->status_sent, static_cast<unsigned long long>(s->bytes_to_client), ttfb, total);
-    }
+    close_upstream(s);
     auto it = sessions_.find(s->id);
     if (it != sessions_.end()) {
         graveyard_.push_back(std::move(it->second));
@@ -554,11 +688,27 @@ void Gateway::close_session(Session* s) {
     }
 }
 
+void Gateway::log_request(const Session* s) const {
+    if (!cfg_.access_log) return;
+    const char* up = s->upstream_idx >= 0 ? ups_[static_cast<std::size_t>(s->upstream_idx)].name.c_str() : "local";
+    auto now = Clock::now();
+    long total = ms_between(s->started, now);
+    long ttfb = s->got_first_byte ? ms_between(s->started, s->first_byte) : -1;
+    std::fprintf(stderr, "%s %s %s -> %s route=%s match=%.2f status=%d bytes=%llu ttfb_ms=%ld total_ms=%ld\n",
+                 s->request_id.c_str(), s->req.method.c_str(), s->req.target.c_str(), up,
+                 std::string(to_string(s->decision.reason)).c_str(), s->decision.match_rate, s->status_sent,
+                 static_cast<unsigned long long>(s->bytes_to_client), ttfb, total);
+}
+
 std::string Gateway::metrics_json() const {
     std::ostringstream o;
     o << "{\"requests_total\":" << requests_total_ << ",\"responses_local\":" << responses_local_
       << ",\"upstream_errors\":" << upstream_errors_ << ",\"client_cancels\":" << client_cancels_
-      << ",\"open_sessions\":" << sessions_.size() << ",\"policy\":\"" << policy_->name() << "\",\"upstreams\":[";
+      << ",\"connections_total\":" << connections_total_ << ",\"keepalive_reuses\":" << keepalive_reuses_
+      << ",\"open_sessions\":" << sessions_.size() << ",\"policy\":\"" << policy_->name() << "\"";
+    auto extra = policy_->metrics_fields();
+    if (!extra.empty()) o << ',' << extra;
+    o << ",\"upstreams\":[";
     for (std::size_t i = 0; i < ups_.size(); ++i) {
         const auto& u = ups_[i];
         if (i) o << ',';

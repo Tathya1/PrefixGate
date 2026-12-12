@@ -17,9 +17,18 @@ void on_signal(int) {
 
 void usage() {
     std::fprintf(stderr,
-                 "usage: prefixgate --upstream HOST:PORT [--upstream HOST:PORT ...]\n"
-                 "                  [--listen HOST:PORT] [--policy round_robin|least_inflight]\n"
-                 "                  [--connect-timeout-ms N] [--upstream-idle-timeout-ms N] [--quiet]\n");
+                 "usage: prefixgate --upstream HOST:PORT [--upstream HOST:PORT ...] [options]\n"
+                 "  --listen HOST:PORT              (default 127.0.0.1:8080)\n"
+                 "  --policy NAME                   round_robin | least_inflight | p2c | cache_aware\n"
+                 "  cache_aware tuning (defaults follow SGLang's router):\n"
+                 "    --block-chars N               prompt chars per cache block (64)\n"
+                 "    --cache-capacity-blocks N     blocks remembered per upstream (65536)\n"
+                 "    --cache-threshold F           min matched fraction to follow the cache (0.5)\n"
+                 "    --balance-abs N               imbalance if max-min in-flight > N ... (32)\n"
+                 "    --balance-rel F               ... and max > F * min (1.0001)\n"
+                 "  --connect-timeout-ms N  --upstream-idle-timeout-ms N  --keepalive-timeout-ms N\n"
+                 "  --seed N                        RNG seed for p2c\n"
+                 "  --quiet                         no access log\n");
 }
 
 }  // namespace
@@ -43,7 +52,22 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (a == "--policy") {
-            cfg.policy = need("--policy");
+            cfg.policy.name = need("--policy");
+        } else if (a == "--block-chars") {
+            cfg.policy.cache.block_chars = std::strtoull(need("--block-chars").c_str(), nullptr, 10);
+        } else if (a == "--cache-capacity-blocks") {
+            cfg.policy.cache.capacity_blocks = std::strtoull(need("--cache-capacity-blocks").c_str(), nullptr, 10);
+        } else if (a == "--cache-threshold") {
+            cfg.policy.cache.cache_threshold = std::strtod(need("--cache-threshold").c_str(), nullptr);
+        } else if (a == "--balance-abs") {
+            cfg.policy.cache.balance_abs_threshold =
+                static_cast<uint32_t>(std::strtoul(need("--balance-abs").c_str(), nullptr, 10));
+        } else if (a == "--balance-rel") {
+            cfg.policy.cache.balance_rel_threshold = std::strtod(need("--balance-rel").c_str(), nullptr);
+        } else if (a == "--seed") {
+            cfg.policy.seed = std::strtoull(need("--seed").c_str(), nullptr, 10);
+        } else if (a == "--keepalive-timeout-ms") {
+            cfg.keepalive_timeout_ms = std::atoi(need("--keepalive-timeout-ms").c_str());
         } else if (a == "--connect-timeout-ms") {
             cfg.connect_timeout_ms = std::atoi(need("--connect-timeout-ms").c_str());
         } else if (a == "--upstream-idle-timeout-ms") {
@@ -60,6 +84,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cfg.policy.cache.block_chars == 0) {
+        std::fprintf(stderr, "--block-chars must be > 0\n");
+        return 2;
+    }
     pg::Gateway gw(cfg);
     std::string err;
     if (!gw.init(err)) {

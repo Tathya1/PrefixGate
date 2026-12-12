@@ -65,8 +65,8 @@ bool is_hop_by_hop(std::string_view name);
 
 std::string status_reason(int code);
 
-// Build a small complete response with a JSON body and Connection: close.
-std::string make_json_response(int code, std::string_view json_body,
-                               const std::vector<Header>& extra = {});
+// Build a small complete response with a JSON body.
+std::string make_json_response(int code, std::string_view json_body, const std::vector<Header>& extra = {},
+                               bool keep_alive = false);
 
 }  // namespace pg::http

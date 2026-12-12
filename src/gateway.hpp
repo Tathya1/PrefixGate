@@ -1,9 +1,12 @@
 // Single-threaded, edge-triggered epoll reverse proxy for OpenAI-compatible LLM servers.
 //
-// Each client connection carries one request (Connection: close in M1). The gateway parses
-// the request, asks the routing Policy for an upstream, opens a non-blocking connection to it,
-// forwards the rewritten request and then relays the upstream response byte-for-byte, so
+// The gateway parses each client request, asks the routing Policy for an upstream, opens a non-blocking
+// connection to it, forwards the rewritten request and relays the response byte-for-byte, so
 // Server-Sent-Event token streams reach the client as soon as each chunk arrives.
+//
+// Client connections are persistent (HTTP/1.1 keep-alive, pipelining-safe). Upstream connections are
+// one-per-request (Connection: close), which makes "upstream EOF" the end of every response; when such a
+// response has no length of its own, it is re-framed as chunked so the client connection can be reused.
 #pragma once
 
 #include <chrono>
@@ -23,10 +26,11 @@ struct Config {
     std::string listen_host = "127.0.0.1";
     uint16_t listen_port = 8080;
     std::vector<std::string> upstreams;  // "host:port"
-    std::string policy = "round_robin";
+    PolicyOptions policy;
     int connect_timeout_ms = 2000;
-    int request_read_timeout_ms = 30000;   // client must send a full request within this
-    int upstream_idle_timeout_ms = 300000; // no upstream bytes for this long -> give up
+    int request_read_timeout_ms = 30000;    // a started request must complete within this
+    int keepalive_timeout_ms = 60000;       // idle keep-alive connections are closed after this
+    int upstream_idle_timeout_ms = 300000;  // no upstream bytes for this long -> give up
     bool access_log = true;
 };
 
@@ -49,11 +53,18 @@ private:
     using Clock = std::chrono::steady_clock;
     enum class Kind : uint8_t { kListener, kClient, kUpstream };
     enum class Phase : uint8_t { kReadRequest, kConnecting, kProxying, kResponding };
+    // How the end of the upstream response body is delimited.
+    enum class Framing : uint8_t { kNoBody, kLength, kChunked, kClose };
 
     struct Session;
+    // epoll_event.data.ptr points at a Handle. Upstream connections get a fresh Handle each time, and a
+    // closed one is only marked stale (freed after the epoll batch): with keep-alive a session can close
+    // one upstream socket and open another inside a single batch, and the kernel may even reuse the fd
+    // number, so a leftover event must be recognisable as belonging to the old connection.
     struct Handle {
         Kind kind;
         Session* session;
+        bool stale = false;
     };
 
     struct Session {
@@ -61,14 +72,20 @@ private:
         int cfd = -1;
         int ufd = -1;
         Handle client_handle{Kind::kClient, nullptr};
-        Handle upstream_handle{Kind::kUpstream, nullptr};
+        std::unique_ptr<Handle> upstream_handle;  // one per upstream connection
         Phase phase = Phase::kReadRequest;
         bool dead = false;
-
         std::string client_ip;
-        std::string in;  // bytes read from client
+        uint32_t requests_served = 0;  // on this client connection
+
+        std::string in;  // bytes read from the client not yet consumed (may hold a pipelined request)
+
+        // ---- per-request state, reset by finish_request() ----
         http::Request req;
+        bool have_request = false;
+        bool keep_alive = false;  // may this client connection be reused after the response?
         std::string request_id;
+        Decision decision;
 
         std::string to_upstream;
         std::size_t to_upstream_off = 0;
@@ -77,7 +94,11 @@ private:
         bool up_head_done = false;
         bool up_eof = false;
         bool upstream_paused = false;  // backpressure: client is slow
-        int up_status = 0;
+        Framing framing = Framing::kClose;
+        bool reframe_chunked = false;  // wrap a close-delimited body in chunked encoding
+        uint64_t body_expected = 0;    // kLength
+        uint64_t body_seen = 0;
+        std::string chunk_tail;  // last bytes of a chunked body, to verify the terminator
 
         std::string to_client;
         std::size_t to_client_off = 0;
@@ -85,9 +106,10 @@ private:
         uint64_t bytes_to_client = 0;
 
         int upstream_idx = -1;
+        bool holds_slot = false;  // counted in ups_[upstream_idx].inflight
         Clock::time_point started;
         Clock::time_point last_activity;
-        Clock::time_point first_byte;  // first upstream byte (time-to-first-byte)
+        Clock::time_point first_byte;
         bool got_first_byte = false;
         int status_sent = 0;
     };
@@ -103,15 +125,20 @@ private:
     void dispatch(Session* s);
     void upstream_connected(Session* s);
     void read_upstream(Session* s);
+    void on_upstream_body(Session* s, std::string_view data);
+    void on_upstream_eof(Session* s);
     void flush_upstream(Session* s);
     void flush_client(Session* s);
-    void respond_local(Session* s, int code, const std::string& json);
+    void respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive);
     void fail_upstream(Session* s, int code, const std::string& why);
+    void finish_request(Session* s);  // response fully delivered
     void sweep_timeouts();
+    void close_upstream(Session* s);
     void close_session(Session* s);
+    void log_request(const Session* s) const;
 
     std::string build_upstream_request(const Session& s) const;
-    std::string rewrite_response_head(const Session& s, const http::ResponseHead& h) const;
+    std::string rewrite_response_head(Session& s, const http::ResponseHead& h);
     std::string metrics_json() const;
 
     Config cfg_;
@@ -126,7 +153,8 @@ private:
     std::unique_ptr<Policy> policy_;
 
     std::unordered_map<uint64_t, std::unique_ptr<Session>> sessions_;
-    std::vector<std::unique_ptr<Session>> graveyard_;  // freed after each epoll batch
+    std::vector<std::unique_ptr<Session>> graveyard_;         // freed after each epoll batch
+    std::vector<std::unique_ptr<Handle>> handle_graveyard_;  // stale upstream handles, same rule
     uint64_t next_id_ = 1;
 
     // counters
@@ -134,6 +162,8 @@ private:
     uint64_t responses_local_ = 0;
     uint64_t upstream_errors_ = 0;
     uint64_t client_cancels_ = 0;
+    uint64_t connections_total_ = 0;
+    uint64_t keepalive_reuses_ = 0;
 };
 
 }  // namespace pg

@@ -38,7 +38,7 @@ def wait_port(port, timeout=10.0):
 
 
 class Cluster:
-    def __init__(self, n_upstreams=3, policy="round_robin", mock_args=(), dead_upstreams=0):
+    def __init__(self, n_upstreams=3, policy="round_robin", mock_args=(), dead_upstreams=0, gw_args=()):
         self.procs = []
         self.up_ports = []
         for _ in range(n_upstreams):
@@ -54,6 +54,7 @@ class Cluster:
                 "--connect-timeout-ms", "1000"]
         for p in self.up_ports + self.dead_ports:
             args += ["--upstream", f"127.0.0.1:{p}"]
+        args += list(gw_args)
         self.gw = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_port(self.port)
 
@@ -154,7 +155,7 @@ class ProxyTests(unittest.TestCase):
         r = c.getresponse()
         self.assertEqual(r.status, 200)
         self.assertEqual(r.getheader("Content-Type"), "text/event-stream")
-        first = r.fp.readline()
+        first = r.readline()  # decodes chunked framing (the gateway re-frames for keep-alive)
         t_first = time.time() - t0
         rest = r.read()
         t_total = time.time() - t0
@@ -240,7 +241,11 @@ class ProxyTests(unittest.TestCase):
         m = self.cluster.metrics()
         self.assertEqual(sum(u["requests"] for u in m["upstreams"]), 200)
         self.assertTrue(all(u["inflight"] == 0 for u in m["upstreams"]))
-        self.assertEqual(m["open_sessions"], 1)  # only the /metrics request itself
+        # Clients have closed; the gateway notices asynchronously. Only the /metrics connection should remain.
+        deadline = time.time() + 5
+        while time.time() < deadline and self.cluster.metrics()["open_sessions"] != 1:
+            time.sleep(0.05)
+        self.assertEqual(self.cluster.metrics()["open_sessions"], 1)
 
 
 if __name__ == "__main__":
