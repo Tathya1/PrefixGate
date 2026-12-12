@@ -195,15 +195,12 @@ void Gateway::read_client(Session* s) {
             // After the request is complete, extra bytes (pipelining) are ignored: one request per connection.
             continue;
         }
-        if (n == 0) {
-            // Peer closed. Before the request is complete this is just a dropped connection; after dispatch
-            // it means the user cancelled, so we tear down the upstream too and free the model slot.
-            if (s->phase != Phase::kReadRequest && s->phase != Phase::kResponding) ++client_cancels_;
-            close_session(s);
-            return;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        if (errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        if (n < 0 && errno == EINTR) continue;
+        // Peer closed (n == 0) or reset the connection (ECONNRESET: it closed with unread data, so the
+        // kernel sent RST). Before the request is complete this is just a dropped connection; after
+        // dispatch it means the user cancelled, so we tear down the upstream too and free the model slot.
+        if (s->phase == Phase::kConnecting || s->phase == Phase::kProxying) ++client_cancels_;
         close_session(s);
         return;
     }

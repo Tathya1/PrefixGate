@@ -20,7 +20,7 @@ jobs:
             flags: -DCMAKE_BUILD_TYPE=Debug -DPG_SANITIZE=ON
     name: ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install tools
         run: sudo apt-get update && sudo apt-get install -y ninja-build
       - name: Configure

@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -175,13 +176,33 @@ class ProxyTests(unittest.TestCase):
         s.close()     # user hits "stop generating"
         deadline = time.time() + 5
         while time.time() < deadline:
-            if self.cluster.upstream_stats(self.cluster.up_ports[0])["cancelled"] >= 1:
+            if (self.cluster.upstream_stats(self.cluster.up_ports[0])["cancelled"] >= 1
+                    and self.cluster.metrics()["client_cancels"] >= 1):
                 break
-            time.sleep(0.1)
+            time.sleep(0.05)
         self.assertGreaterEqual(self.cluster.upstream_stats(self.cluster.up_ports[0])["cancelled"], 1)
         m = self.cluster.metrics()
         self.assertEqual(m["upstreams"][0]["inflight"], 0)
         self.assertGreaterEqual(m["client_cancels"], 1)
+
+    def test_client_reset_is_counted_as_cancel(self):
+        # Closing with unread data in the receive buffer makes the kernel send RST, so the gateway sees
+        # ECONNRESET rather than a clean EOF. Both must cancel the upstream and be counted.
+        self.cluster = Cluster(1, mock_args=("--ttft-ms", "10", "--tpot-ms", "20"))
+        s = socket.create_connection(("127.0.0.1", self.cluster.port))
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # abortive close -> RST
+        payload = json.dumps(dict(MSG, stream=True, max_tokens=200)).encode()
+        s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+        s.recv(64)
+        time.sleep(0.2)  # let more tokens pile up unread
+        s.close()
+        deadline = time.time() + 5
+        while time.time() < deadline and self.cluster.metrics()["client_cancels"] < 1:
+            time.sleep(0.05)
+        m = self.cluster.metrics()
+        self.assertGreaterEqual(m["client_cancels"], 1)
+        self.assertEqual(m["upstreams"][0]["inflight"], 0)
 
     def test_dead_upstream_returns_502_and_is_counted(self):
         self.cluster = Cluster(0, dead_upstreams=1)
