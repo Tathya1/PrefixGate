@@ -93,7 +93,8 @@ async def read_request(reader):
 
 
 def http_response(status, body, ctype, name, extra=None):
-    reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error"}.get(status, "OK")
+    reason = {200: "OK", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error", 502: "Bad Gateway",
+              503: "Service Unavailable"}.get(status, "Error")
     hdrs = [f"HTTP/1.1 {status} {reason}", f"Content-Type: {ctype}", f"Content-Length: {len(body)}",
             f"X-Upstream-Name: {name}", "Connection: close"]
     for k, v in (extra or {}).items():
@@ -137,7 +138,14 @@ class Server:
             elif method == "GET" and target == "/stats":
                 writer.write(http_response(200, json.dumps(STATS).encode(), "application/json", args.name))
             elif method == "POST" and target in ("/v1/chat/completions", "/v1/completions"):
-                await self.complete(writer, headers, body)
+                if args.drop:  # read the request, then vanish without answering (crashed worker)
+                    writer.transport.abort()
+                    return
+                if args.fail_status:
+                    writer.write(http_response(args.fail_status, b'{"error":{"message":"overloaded"}}',
+                                               "application/json", args.name))
+                else:
+                    await self.complete(writer, headers, body)
             else:
                 writer.write(http_response(404, b'{"error":"not found"}', "application/json", args.name))
             await writer.drain()
@@ -216,6 +224,8 @@ async def main():
     ap.add_argument("--tpot-ms", type=float, default=5, help="time per output token")
     ap.add_argument("--tokens", type=int, default=16, help="output tokens when the request has no max_tokens")
     ap.add_argument("--stop-after", type=int, default=None, help="stop generating after N tokens (EOS)")
+    ap.add_argument("--fail-status", type=int, default=0, help="answer completions with this HTTP status")
+    ap.add_argument("--drop", action="store_true", help="close completion connections without answering")
     ap.add_argument("--unhealthy-file", default=None,
                     help="while this file exists, /health returns 503 (simulates a replica that is loading)")
     args = ap.parse_args()

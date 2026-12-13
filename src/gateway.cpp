@@ -404,14 +404,29 @@ void Gateway::finish_request(Session* s) {
 // ---------------------------------------------------------------- upstream side
 
 void Gateway::dispatch(Session* s) {
+    if (s->attempts == 0) {
+        s->tried.assign(ups_.size(), false);
+        s->idempotent = s->req.method == "GET" || s->req.method == "HEAD" || s->req.method == "OPTIONS" ||
+                        s->req.header("idempotency-key").has_value();
+    }
+    ++s->attempts;
     RouteContext ctx{s->req.method, s->req.target, s->req.body, s->info.is_generation ? &s->info.prompt : nullptr};
-    s->decision = policy_->pick(ctx, ups_);
+    if (s->attempts == 1) {
+        s->decision = policy_->pick(ctx, ups_);
+    } else {
+        // Retry: same policy, but upstreams already tried look unavailable.
+        std::vector<Upstream> view = ups_;
+        for (std::size_t i = 0; i < view.size(); ++i)
+            if (s->tried[i]) view[i].healthy = false;
+        s->decision = policy_->pick(ctx, view);
+    }
     int idx = s->decision.upstream;
     if (idx < 0) {
         ++upstream_errors_;
         respond_local(s, 503, error_json("no_upstream", "no healthy upstream available"), true);
         return;
     }
+    s->tried[static_cast<std::size_t>(idx)] = true;
     s->upstream_idx = idx;
     Upstream& up = ups_[static_cast<std::size_t>(idx)];
     ++up.inflight;
@@ -422,22 +437,20 @@ void Gateway::dispatch(Session* s) {
     bool in_progress = false;
     int fd = net::connect_nonblocking(endpoints_[static_cast<std::size_t>(idx)], in_progress, err);
     if (fd < 0) {
-        fail_upstream(s, 502, "connect to " + up.name + " failed: " + err);
+        fail_upstream(s, 502, "connect to " + up.name + " failed: " + err, /*sent=*/false);
         return;
     }
     s->ufd = fd;
     s->upstream_handle = std::make_unique<Handle>(Handle{Kind::kUpstream, s, false});
-    s->to_upstream = build_upstream_request(*s);
+    s->to_upstream = build_upstream_request(*s);  // the body stays in req for a possible retry
     s->to_upstream_off = 0;
-    s->req.body.clear();
-    s->req.body.shrink_to_fit();
     s->phase = Phase::kConnecting;
     s->last_activity = Clock::now();
     epoll_event ev{};
     ev.events = kUpstreamEvents;
     ev.data.ptr = s->upstream_handle.get();
     if (::epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) < 0) {
-        fail_upstream(s, 502, std::string("epoll_ctl(upstream): ") + std::strerror(errno));
+        fail_upstream(s, 502, std::string("epoll_ctl(upstream): ") + std::strerror(errno), /*sent=*/false);
         return;
     }
     if (!in_progress) upstream_connected(s);
@@ -484,7 +497,8 @@ void Gateway::on_upstream(Session* s, uint32_t events) {
         if (soerr != 0) {
             fail_upstream(s, 502,
                           "connect to " + ups_[static_cast<std::size_t>(s->upstream_idx)].name +
-                              " failed: " + std::strerror(soerr));
+                              " failed: " + std::strerror(soerr),
+                          /*sent=*/false);
             return;
         }
         upstream_connected(s);
@@ -514,7 +528,8 @@ void Gateway::flush_upstream(Session* s) {
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (n < 0 && errno == EINTR) continue;
-        fail_upstream(s, 502, std::string("write to upstream failed: ") + std::strerror(errno));
+        fail_upstream(s, 502, std::string("write to upstream failed: ") + std::strerror(errno),
+                      /*sent=*/s->to_upstream_off > 0);
         return;
     }
     if (!s->to_upstream.empty()) {
@@ -543,20 +558,27 @@ void Gateway::read_upstream(Session* s) {
                 auto end = http::find_header_end(s->up_head);
                 if (end == std::string::npos) {
                     if (s->up_head.size() > http::kMaxHeaderBytes) {
-                        fail_upstream(s, 502, "upstream response header too large");
+                        fail_upstream(s, 502, "upstream response header too large", true);
                         return;
                     }
                     continue;
                 }
                 http::ResponseHead head;
                 if (!http::parse_response_head(std::string_view(s->up_head).substr(0, end), head)) {
-                    fail_upstream(s, 502, "malformed upstream response");
+                    fail_upstream(s, 502, "malformed upstream response", true);
+                    return;
+                }
+                // Passive health signal: gateway-style errors count against the upstream.
+                const bool bad = head.status == 502 || head.status == 503 || head.status == 504;
+                record_upstream_result(s->upstream_idx, !bad);
+                if (bad && can_retry(s, /*sent=*/true)) {
+                    // Nothing has reached the client yet: drop this response and try elsewhere.
+                    fail_upstream(s, head.status, "upstream returned " + std::to_string(head.status), true,
+                                  /*record_health=*/false);
                     return;
                 }
                 s->up_head_done = true;
                 s->status_sent = head.status;
-                // Passive health signal: gateway-style errors count against the upstream.
-                record_upstream_result(s->upstream_idx, head.status != 502 && head.status != 503 && head.status != 504);
                 s->to_client += rewrite_response_head(*s, head);
                 std::string rest = s->up_head.substr(end);
                 s->up_head.clear();
@@ -576,7 +598,7 @@ void Gateway::read_upstream(Session* s) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) return;
         if (errno == EINTR) continue;
         if (!s->up_head_done) {
-            fail_upstream(s, 502, std::string("upstream read failed: ") + std::strerror(errno));
+            fail_upstream(s, 502, std::string("upstream read failed: ") + std::strerror(errno), true);
         } else {
             // Mid-stream failure: the status line is already out, so we can only cut the stream.
             ++upstream_errors_;
@@ -608,7 +630,7 @@ void Gateway::on_upstream_body(Session* s, std::string_view data) {
 
 void Gateway::on_upstream_eof(Session* s) {
     if (!s->up_head_done) {
-        fail_upstream(s, 502, "upstream closed before sending a response");
+        fail_upstream(s, 502, "upstream closed before sending a response", true);
         return;
     }
     s->up_eof = true;
@@ -687,6 +709,8 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
     if (s.reframe_chunked) out += "Transfer-Encoding: chunked\r\n";
     out += "X-PrefixGate-Upstream: ";
     out += ups_[static_cast<std::size_t>(s.upstream_idx)].name;
+    out += "\r\nX-PrefixGate-Attempts: ";
+    out += std::to_string(s.attempts);
     out += "\r\nX-PrefixGate-Route: ";
     out += to_string(s.decision.reason);
     out += "\r\nX-PrefixGate-Match: ";
@@ -697,18 +721,47 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
     return out;
 }
 
-void Gateway::fail_upstream(Session* s, int code, const std::string& why) {
+bool Gateway::can_retry(const Session* s, bool sent) const {
+    if (s->attempts >= cfg_.max_attempts) return false;
+    if (s->bytes_to_client > 0 || s->up_head_done) return false;  // the client already has part of a response
+    // If the upstream may have received the request, re-sending could run (and bill) it twice. Only safe
+    // for requests the client marked as idempotent.
+    if (sent && !s->idempotent) return false;
+    for (std::size_t i = 0; i < ups_.size(); ++i)
+        if (ups_[i].healthy && !s->tried[i]) return true;
+    return false;
+}
+
+void Gateway::fail_upstream(Session* s, int code, const std::string& why, bool sent, bool record_health) {
     ++upstream_errors_;
     if (s->upstream_idx >= 0) {
         ++ups_[static_cast<std::size_t>(s->upstream_idx)].failures;
-        record_upstream_result(s->upstream_idx, false);
+        if (record_health) record_upstream_result(s->upstream_idx, false);
     }
     close_upstream(s);
     if (s->bytes_to_client > 0 || s->up_head_done) {  // response already started: can only cut it
         close_session(s);
         return;
     }
-    // Retries before the first byte belong to milestone 3 (needs idempotency keys to be safe).
+    if (can_retry(s, sent)) {
+        ++retries_;
+        if (cfg_.access_log)
+            std::fprintf(stderr, "%s attempt %d failed (%s); retrying on another upstream\n", s->request_id.c_str(),
+                         s->attempts, why.c_str());
+        // Reset per-attempt state; the admission, request and client side stay as they are.
+        s->up_head.clear();
+        s->up_eof = false;
+        s->upstream_paused = false;
+        s->framing = Framing::kClose;
+        s->reframe_chunked = false;
+        s->body_expected = s->body_seen = 0;
+        s->chunk_tail.clear();
+        s->got_first_byte = false;
+        s->to_upstream.clear();
+        s->to_upstream_off = 0;
+        dispatch(s);
+        return;
+    }
     respond_local(s, code, error_json("upstream_error", why), /*allow_keep_alive=*/true);
 }
 
@@ -737,8 +790,8 @@ void Gateway::sweep_timeouts() {
         }
     }
     for (Session* s : expired_close) close_session(s);
-    for (Session* s : expired_connect) fail_upstream(s, 504, "connect timeout");
-    for (Session* s : expired_idle) fail_upstream(s, 504, "upstream idle timeout");
+    for (Session* s : expired_connect) fail_upstream(s, 504, "connect timeout", /*sent=*/false);
+    for (Session* s : expired_idle) fail_upstream(s, 504, "upstream idle timeout", /*sent=*/true);
 }
 
 void Gateway::close_upstream(Session* s) {
@@ -916,6 +969,7 @@ std::string Gateway::metrics_json() const {
     o << "{\"requests_total\":" << requests_total_ << ",\"responses_local\":" << responses_local_
       << ",\"upstream_errors\":" << upstream_errors_ << ",\"client_cancels\":" << client_cancels_
       << ",\"connections_total\":" << connections_total_ << ",\"keepalive_reuses\":" << keepalive_reuses_
+      << ",\"retries\":" << retries_
       << ",\"open_sessions\":" << sessions_.size() << ",\"policy\":\"" << policy_->name() << "\"";
     auto extra = policy_->metrics_fields();
     if (!extra.empty()) o << ',' << extra;

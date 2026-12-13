@@ -38,6 +38,7 @@ struct Config {
     std::string tenants_path;                // JSON tenant/limit config; empty = no limits
     HealthOptions health;                    // active probes + passive outlier ejection
     std::string health_path = "/health";
+    int max_attempts = 2;                    // per request, across different upstreams
     bool inject_stream_usage = true;         // ask upstreams for a usage chunk when metering streams
     bool access_log = true;
 };
@@ -134,6 +135,9 @@ private:
 
         int upstream_idx = -1;
         bool holds_slot = false;  // counted in ups_[upstream_idx].inflight
+        int attempts = 0;
+        std::vector<bool> tried;  // upstreams already tried for this request
+        bool idempotent = false;  // safe to re-send after the upstream may have seen it
         Clock::time_point started;
         Clock::time_point last_activity;
         Clock::time_point first_byte;
@@ -161,7 +165,10 @@ private:
     bool admit(Session* s);   // false if a rejection response was sent
     void settle(Session* s);  // charge the tenant for an admitted request (idempotent)
     double now_s() const;
-    void fail_upstream(Session* s, int code, const std::string& why);
+    // Upstream attempt failed before the response started. `sent`: the upstream may have received the
+    // request. Retries on another upstream when that is safe; otherwise answers the client with `code`.
+    void fail_upstream(Session* s, int code, const std::string& why, bool sent, bool record_health = true);
+    bool can_retry(const Session* s, bool sent) const;
     void finish_request(Session* s);  // response fully delivered
     void sweep_timeouts();
     void close_upstream(Session* s);
@@ -208,6 +215,7 @@ private:
     uint64_t client_cancels_ = 0;
     uint64_t connections_total_ = 0;
     uint64_t keepalive_reuses_ = 0;
+    uint64_t retries_ = 0;
 };
 
 }  // namespace pg

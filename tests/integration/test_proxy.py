@@ -38,13 +38,16 @@ def wait_port(port, timeout=10.0):
 
 
 class Cluster:
-    def __init__(self, n_upstreams=3, policy="round_robin", mock_args=(), dead_upstreams=0, gw_args=()):
+    def __init__(self, n_upstreams=3, policy="round_robin", mock_args=(), dead_upstreams=0, gw_args=(),
+                 per_upstream_args=None):
+        """per_upstream_args: {index: (extra mock args)} to make individual replicas misbehave."""
         self.procs = []
         self.up_ports = []
-        for _ in range(n_upstreams):
+        for i in range(n_upstreams):
             p = free_port()
             self.up_ports.append(p)
-            self.procs.append(subprocess.Popen([sys.executable, MOCK, "--port", str(p), *mock_args],
+            extra = (per_upstream_args or {}).get(i, ())
+            self.procs.append(subprocess.Popen([sys.executable, MOCK, "--port", str(p), *mock_args, *extra],
                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         for p in self.up_ports:
             wait_port(p)

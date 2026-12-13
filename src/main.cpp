@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -28,6 +29,8 @@ void usage() {
                  "    --balance-rel F               ... and max > F * min (1.0001)\n"
                  "  --connect-timeout-ms N  --upstream-idle-timeout-ms N  --keepalive-timeout-ms N\n"
                  "  --tenants FILE                  per-tenant rate/concurrency/token limits (JSON)\n"
+                 "  --max-attempts N                tries per request on different upstreams (2); after the\n"
+                 "                                  request was sent, only with Idempotency-Key or GET/HEAD\n"
                  "  health: --health-path P (/health)  --health-interval-ms N (5000, 0 = off)\n"
                  "          --health-timeout-ms N (1000)  --unhealthy-threshold N (2)  --healthy-threshold N (2)\n"
                  "          --eject-after N (3, 0 = off)  --ejection-base-ms N (5000)  --ejection-max-ms N (60000)\n"
@@ -69,6 +72,8 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(std::strtoul(need("--balance-abs").c_str(), nullptr, 10));
         } else if (a == "--balance-rel") {
             cfg.policy.cache.balance_rel_threshold = std::strtod(need("--balance-rel").c_str(), nullptr);
+        } else if (a == "--max-attempts") {
+            cfg.max_attempts = std::max(1, std::atoi(need("--max-attempts").c_str()));
         } else if (a == "--health-path") {
             cfg.health_path = need("--health-path");
         } else if (a == "--health-interval-ms") {

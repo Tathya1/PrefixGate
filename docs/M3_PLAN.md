@@ -23,7 +23,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
     down and `healthy_threshold` successes bring it back.
   - Passive: consecutive connect failures eject an upstream for an exponentially growing period.
   - Going down clears its entries in the prefix index (`Policy::upstream_reset`).
-- [ ] **3. Retries before the first byte**
+- [x] **3. Retries before the first byte**
   - Connect failures are always retried on another upstream (the request never left the gateway).
   - Failures after the request was sent are retried only when the request carries an `Idempotency-Key`.
   - Bounded attempts, never the same upstream twice, never after a byte reached the client.
@@ -55,3 +55,8 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   exponential backoff), non-blocking probes in the event loop (`Kind::kProbe`, same stale-handle rule),
   passive signals from connect/read failures and 502/503/504, going DOWN clears the prefix index. Mock
   gained `--unhealthy-file` and ignores /health in its request stats. Unit: 60. Integration: 33.
+- 2026-12-13: step 3 done. `--max-attempts` (default 2). Connect failures/timeouts always retried; failures
+  after the request was sent (drop, read error, 502/503/504 response) only with `Idempotency-Key` or
+  GET/HEAD/OPTIONS. Retries exclude tried upstreams by giving the policy a view where they are unavailable.
+  Body is kept until the request ends. `X-PrefixGate-Attempts` header, `retries` metric. Mock gained
+  `--fail-status` and `--drop`; harness gained `per_upstream_args`. Integration: 40.

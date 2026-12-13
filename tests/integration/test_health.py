@@ -59,7 +59,7 @@ class HealthTests(unittest.TestCase):
     def test_passive_ejection_with_backoff(self):
         # No probes: only real traffic tells the gateway that upstream 1 (nothing listening) is broken.
         self.cluster = Cluster(1, dead_upstreams=1,
-                               gw_args=("--health-interval-ms", "0", "--eject-after", "3",
+                               gw_args=("--health-interval-ms", "0", "--max-attempts", "1", "--eject-after", "3",
                                         "--ejection-base-ms", "400", "--ejection-max-ms", "5000"))
         statuses = [self.cluster.chat(MSG)[0].status for _ in range(12)]
         # round robin alternates: the dead upstream fails 3 times, then is ejected
