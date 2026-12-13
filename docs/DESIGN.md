@@ -153,13 +153,156 @@ one `epoll_wait` batch, and the kernel may reuse the fd number. Each upstream co
 own `Handle` object. A closed one is marked stale and freed after the batch, so leftover events for the old
 socket are ignored (§3 covers the same idea for sessions).
 
-## 9. Known limitations
+## 9. Tenants and admission control (`limits.{hpp,cpp}`)
 
+A tenant is identified by its API key (`Authorization: Bearer ...`); unknown keys share the `default`
+tenant, or get 401 when `require_api_key` is set. Each tenant has three independent limits, checked in
+this order (a request rejected by an earlier check consumes nothing from the later ones):
+
+| Limit | Mechanism | Rejection |
+|---|---|---|
+| concurrency | counter of in-flight requests | 429 `concurrency_limit_exceeded` + `Retry-After` |
+| request rate | token bucket, `rps` refill, `burst` capacity | 429 `rate_limit_exceeded` + `Retry-After` |
+| token budget | token bucket of `tokens_per_minute`, continuous refill | 429 `tokens_rate_limit_exceeded` + `Retry-After` |
+
+**Reserve, then settle.** The real cost of an LLM request is only known when it ends. At admission the
+gateway reserves the worst case (`prompt estimate + max_tokens`, like a card authorisation). When the
+response ends it settles with the usage the model server reported and returns the difference (the
+capture). If a response used more than was reserved, the bucket goes negative: the tenant is in debt and
+later requests wait for the refill. A request whose reservation exceeds the whole bucket can never succeed,
+so it gets `request_too_large` instead of an endless `Retry-After`.
+
+**Metering streams.** Usage arrives in the last SSE chunk only if the client asked for
+`stream_options.include_usage`, so the gateway adds it to streamed requests when limits are on (and the
+client did not). `UsageSniffer` reads a copy of the relayed bytes incrementally: it undoes chunked framing,
+splits SSE events, and reads OpenAI `usage` or llama.cpp `timings`. The relayed bytes are never modified. If
+a stream ends without usage (cancelled, or a server that ignores the option), the charge is estimated from
+the prompt length and the number of content events, and counted separately (`settled_estimated`).
+
+## 10. Health checking and outlier ejection (`health.{hpp,cpp}`)
+
+Two signals, as in Envoy:
+
+- **Active:** every `--health-interval-ms` a non-blocking `GET /health` per upstream, run in the same event
+  loop (`Kind::kProbe` handles, same stale-handle rule as §3). `unhealthy_threshold` consecutive failures
+  mark the upstream down; `healthy_threshold` successes bring it back.
+- **Passive:** connect failures, read errors and 502/503/504 responses from real traffic count as failures.
+  `eject_after` in a row eject the upstream for `ejection_base x 2^(n-1)`, capped at `ejection_max`, so a
+  flapping replica stays out longer each time.
+
+`HealthState` is a pure state machine with time passed in, so it is unit-tested without sockets. When an
+upstream goes down, the router's prefix index for it is cleared (`Policy::upstream_reset`): its KV cache is
+probably gone (restart) or cold, and routing traffic back to it by stale cache affinity would be wrong.
+
+## 11. Retries (`fail_upstream`, `can_retry`)
+
+A retry is only safe if the client cannot tell. Rules, in order:
+
+1. Never after a byte of the response reached the client.
+2. Never on an upstream already tried for this request; the policy picks again from a view where tried
+   upstreams look unavailable, so cache-aware routing picks the next-best cache.
+3. Connect failures and connect timeouts are always retried: the request never left the gateway.
+4. After the request was sent (dropped connection, read error, 502/503/504), the upstream may have run
+   it. Re-sending is only allowed for GET/HEAD/OPTIONS or a request with an `Idempotency-Key`; otherwise
+   the client gets the error, because a blind retry can run and bill a generation twice.
+
+Attempts are bounded by `--max-attempts` (default 2), and the response says how many it took
+(`X-PrefixGate-Attempts`).
+
+## 12. Idempotency keys (`idempotency.{hpp,cpp}`)
+
+Stripe's semantics, scoped per tenant (two tenants can use the same key):
+
+| Situation | Result |
+|---|---|
+| first request with a key | runs; the key is held "in flight" |
+| same key while in flight | 409: the client must wait, not race |
+| same key after completion | stored response replayed with `Idempotent-Replayed: true`; not re-run, not re-billed |
+| same key, different method/path/body | 422: a key names one operation |
+
+The gateway captures the decoded response body while relaying it (`ChunkedDecoder` removes transfer
+framing; SSE streams are stored as their event bytes and replayed whole). A result is stored only if the
+body was provably complete (§8) and the status is below 500, so a failed attempt can be retried with the
+same key. Keys expire after a TTL; at most `max_keys` results are kept (oldest first); bodies over
+`max_body` are not stored and release the key.
+
+**Withholding the last byte (`hold_tail`).** A client that has the whole response may retry or act on it
+immediately. If the gateway stored the result *after* the client saw the end, a fast retry could race into a
+409. So the last byte of every idempotent (and, with a WAL, every billed) response is held back until the
+result is recorded and the charge settled. CI found this race; the fix and the test that exposed it are in
+the history (`0942106`).
+
+## 13. Write-ahead log and the token ledger (`wal.{hpp,cpp}`, `ledger.{hpp,cpp}`)
+
+**Ledger.** Usage is booked as double-entry transactions whose postings sum to zero:
+
+```
+txn 42  ref pg-7-3   tenant:acme  -1520   upstream:10.0.0.5:8000  +1520
+```
+
+"Tokens consumed by acme" and "tokens served by each replica" are two views of the same entries, and the sum
+over all accounts must be zero. `ledger.imbalance` in `/metrics` exposes it; anything else means a bug or
+corruption. `GET /v1/usage` returns the caller's own balance.
+
+**Log format.** Append-only, little-endian, `PGWAL01\n` magic, then records of
+`[u32 len][u32 crc32c][u8 type][payload]` (CRC-32C, software table, checked against the standard test
+vector). A file without the magic is refused rather than overwritten.
+
+**One record per request.** A finished request writes one `kCommit` record holding both its ledger
+transaction and its idempotent result. Two separate records could tear between them, and either half alone
+is wrong: a result without its charge replays unbilled forever, and a charge without its result bills the
+client's retry a second time.
+
+**Group commit.** Records are appended to a buffer during the event-loop batch. At the end of the batch,
+`commit_wal()` writes the buffer and calls `fdatasync` once, then releases the responses whose last byte was
+waiting for it (`wal_wait`). Many requests share one disk flush, and the guarantee is simple: **if a client
+has received the complete response, its charge and its idempotent result are on disk.** If a write or fsync
+fails, the gateway stops (fail-stop) instead of retrying: after a failed fsync the kernel may have dropped
+the dirty pages, and a second fsync can report success for data that never reached the disk (the
+PostgreSQL "fsyncgate" lesson). The responses waiting on that sync are never released.
+
+**Recovery.** On start the log is replayed in order. Replay stops at the first record that is torn (shorter
+than its header says), has an impossible length, or fails its CRC, and the file is truncated there, so new
+records follow good data. That is the correct behaviour for a crash in the middle of an append: every record
+after it was never acknowledged. A record that passes its CRC but cannot be decoded is not a torn write; the
+gateway refuses to start rather than guess about billing data. Idempotency expiry times are wall-clock, so
+they mean the same thing after a restart.
+
+**Compaction.** Past `--wal-compact-bytes` (and twice the size after the last compaction, so a large live
+set cannot cause a compaction loop) the log is rewritten as one balanced snapshot transaction holding every
+non-zero balance, plus the unexpired idempotent results. The new image goes to a temp file, is fsynced,
+renamed over the log, and the directory is fsynced. The rename is the commit point: a crash before it leaves
+the old log intact.
+
+**What a crash can and cannot do.** Kill the gateway at any instant, restart it, and have clients retry with
+their keys:
+
+- a response the client fully received replays byte for byte, and is billed exactly once;
+- a request cut off before its record was durable ran (or not) without being billed, and the retry runs and
+  bills it once. The tokens the model spent on the lost attempt are not billed to anyone: the ledger errs
+  towards under-billing, never double-billing.
+
+`tests/integration/test_durability.py` checks this with SIGKILL under load (12 concurrent clients, random
+kill time, every key retried afterwards), torn tails, bit flips, and compaction followed by a crash.
+`--debug-wal-delay-ms` stalls each log write, which widens the crash window so the kill lands between
+"response complete" and "record on disk" most of the time. Both crash tests were run against a build
+without the durability wait, and both failed (4/5 and 5/5 runs), so they detect the bug they are meant to.
+
+## 14. Known limitations
+
+- `cache_aware`'s imbalance thresholds must match replica capacity. SGLang's defaults (`balance_abs 32`)
+  suit GPU servers that batch dozens of requests; on 4-slot CPU replicas they let affinity overload one
+  replica, and cache-aware routing lost to plain load balancing until `--balance-abs` was set to the slot
+  count (README, real llama.cpp benchmark). Deriving the threshold from each replica's reported slot count
+  (llama.cpp `/slots`, vLLM metrics) would remove the knob.
 - Upstream connections are not pooled (connect per request). On a LAN this costs a TCP handshake (~0.1 ms
   locally), small next to model latency, but it is the next step for the overhead benchmark (M4).
-- No retries yet. A retry is only safe before the first byte reaches the client, and only for idempotent work, so
-  it waits for idempotency keys in M3.
-- No active health checks. `healthy` is a hook that policies respect; M3 adds checks and outlier ejection.
+- One `fdatasync` per event-loop batch adds the disk's flush latency to the end of every billed response
+  (not to time-to-first-token). `--wal-no-fsync` removes it for benchmarks and is not crash-safe.
+- Compaction runs on the event loop and copies every live idempotent result, so a very large result set
+  causes a pause. A background compactor (log segments + snapshot file) would remove it.
+- Tenant limits are per gateway process; several gateways would need a shared limiter (e.g. Redis cells).
+- Idempotency TTLs follow the wall clock, so a large clock jump expires keys early or late.
 - Timeouts use a 100 ms sweep over all sessions, O(n) per sweep. A timer wheel would make it O(expired).
 - Single thread. Scaling plan: `SO_REUSEPORT` with one loop per core. The prefix index then needs one owner
   (or per-core shards with sticky hashing of the first block).

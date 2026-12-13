@@ -42,7 +42,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
 - [x] **6. Fault-injection tests**
   - `kill -9` the gateway under load, restart, and check: ledger balances to zero, no request billed twice,
     idempotent retries after the crash replay instead of re-running. Torn-tail and bit-flip WAL recovery.
-- [ ] **7. Docs**: DESIGN sections, README, results
+- [x] **7. Docs**: DESIGN sections, README, results
 
 ## Status log
 
@@ -86,4 +86,9 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   - Both crash tests were checked against a negative control (gateway built without the durability wait):
     the load test failed 4/5 runs and the restart test 5/5; the real build passed 15/15 full-suite runs and 20/20 stress
     runs. Unit: 82. Integration: 58.
-  NEXT: step 7 (docs).
+- 2026-12-13: step 7 done. DESIGN §9-13 (limits, health, retries, idempotency, WAL and ledger) and
+  limitations; README rewritten for M3. Milestone 3 complete.
+- 2026-12-13 (M4 start): real llama.cpp benchmark on CPU with a random-weight GGUF (`tools/random_gguf.py`;
+  the VM cannot download trained weights, Hugging Face Jobs needs a paid account). Default cache_aware lost
+  to p2c; `--balance-abs 4` (replica slot count) won on p50/mean/p99. Overhead benchmark vs LiteLLM
+  (`tools/overhead_bench.py`, mock `--concurrent`): PrefixGate < 1 ms p50 overhead, LiteLLM +23 ms at c=1.
