@@ -26,9 +26,11 @@ add_library(pgcore STATIC
   src/http.cpp
   src/prefix_index.cpp
   src/prompt.cpp
+  src/chunked.cpp
   src/usage.cpp
   src/limits.cpp
   src/health.cpp
+  src/idempotency.cpp
   src/router.cpp
   src/net.cpp
   src/gateway.cpp)
@@ -48,7 +50,8 @@ add_executable(unit_tests
   tests/unit/test_prompt.cpp
   tests/unit/test_usage.cpp
   tests/unit/test_limits.cpp
-  tests/unit/test_health.cpp)
+  tests/unit/test_health.cpp
+  tests/unit/test_idempotency.cpp)
 target_link_libraries(unit_tests PRIVATE pgcore)
 add_test(NAME unit COMMAND unit_tests)
 

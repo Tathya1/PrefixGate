@@ -14,6 +14,8 @@
 #include <string>
 #include <string_view>
 
+#include "chunked.hpp"
+
 namespace pg {
 
 struct Usage {
@@ -45,13 +47,7 @@ private:
     bool chunked_ = false;
     bool sse_ = false;
 
-    // chunked decoder state
-    enum class CState : uint8_t { kSize, kData, kDataCrlf, kTrailer, kDone };
-    CState cstate_ = CState::kSize;
-    std::string size_line_;
-    uint64_t chunk_left_ = 0;
-    std::size_t crlf_left_ = 0;
-    std::string trailer_line_;
+    ChunkedDecoder dechunk_;
 
     std::string line_;  // partial SSE line
     std::string json_;  // buffered JSON body
