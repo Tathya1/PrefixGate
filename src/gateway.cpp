@@ -84,6 +84,8 @@ Gateway::~Gateway() {
         if (s->cfd >= 0) ::close(s->cfd);
         if (s->ufd >= 0) ::close(s->ufd);
     }
+    for (auto& p : probes_)
+        if (p && p->fd >= 0) ::close(p->fd);
     if (lfd_ >= 0) ::close(lfd_);
     if (epfd_ >= 0) ::close(epfd_);
 }
@@ -117,6 +119,9 @@ bool Gateway::init(std::string& err) {
         }
         ups_.push_back(std::move(up));
         endpoints_.push_back(ep);
+        health_.emplace_back(cfg_.health);
+        probes_.emplace_back();
+        next_probe_at_.push_back(0.0);  // first probe right away
     }
 
     epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
@@ -163,6 +168,9 @@ int Gateway::run() {
                 case Kind::kUpstream:
                     if (!h->stale && !h->session->dead) on_upstream(h->session, events[i].events);
                     break;
+                case Kind::kProbe:
+                    if (!h->stale) on_probe(h->probe, events[i].events);
+                    break;
             }
         }
         // Safe: no event of this batch is processed after this point.
@@ -171,6 +179,7 @@ int Gateway::run() {
         auto now = Clock::now();
         if (ms_between(last_sweep, now) >= 100) {
             sweep_timeouts();
+            schedule_probes();
             handle_graveyard_.clear();
             graveyard_.clear();
             last_sweep = now;
@@ -546,6 +555,8 @@ void Gateway::read_upstream(Session* s) {
                 }
                 s->up_head_done = true;
                 s->status_sent = head.status;
+                // Passive health signal: gateway-style errors count against the upstream.
+                record_upstream_result(s->upstream_idx, head.status != 502 && head.status != 503 && head.status != 504);
                 s->to_client += rewrite_response_head(*s, head);
                 std::string rest = s->up_head.substr(end);
                 s->up_head.clear();
@@ -570,6 +581,7 @@ void Gateway::read_upstream(Session* s) {
             // Mid-stream failure: the status line is already out, so we can only cut the stream.
             ++upstream_errors_;
             ++ups_[static_cast<std::size_t>(s->upstream_idx)].failures;
+            record_upstream_result(s->upstream_idx, false);
             close_session(s);
         }
         return;
@@ -687,7 +699,10 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
 
 void Gateway::fail_upstream(Session* s, int code, const std::string& why) {
     ++upstream_errors_;
-    if (s->upstream_idx >= 0) ++ups_[static_cast<std::size_t>(s->upstream_idx)].failures;
+    if (s->upstream_idx >= 0) {
+        ++ups_[static_cast<std::size_t>(s->upstream_idx)].failures;
+        record_upstream_result(s->upstream_idx, false);
+    }
     close_upstream(s);
     if (s->bytes_to_client > 0 || s->up_head_done) {  // response already started: can only cut it
         close_session(s);
@@ -773,6 +788,129 @@ void Gateway::log_request(const Session* s) const {
                  static_cast<unsigned long long>(s->bytes_to_client), ttfb, total);
 }
 
+// ---------------------------------------------------------------- health
+
+void Gateway::record_upstream_result(int idx, bool ok) {
+    if (idx < 0) return;
+    auto i = static_cast<std::size_t>(idx);
+    health_[i].on_request(ok, now_s());
+    update_availability(i, ok ? "request succeeded" : "request failures");
+}
+
+void Gateway::update_availability(std::size_t i, const char* why) {
+    bool avail = health_[i].available(now_s());
+    if (avail == ups_[i].healthy) return;
+    ups_[i].healthy = avail;
+    std::fprintf(stderr, "prefixgate: upstream %s is now %s (%s)\n", ups_[i].name.c_str(), avail ? "UP" : "DOWN",
+                 why);
+    // A replica that went away may come back empty (restart): forget what we believed it cached.
+    if (!avail) policy_->upstream_reset(i);
+}
+
+void Gateway::schedule_probes() {
+    double now = now_s();
+    for (std::size_t i = 0; i < ups_.size(); ++i) {
+        if (probes_[i] && now - probes_[i]->started > cfg_.health.timeout_s) finish_probe(i, false, "probe timeout");
+        if (!probes_[i] && cfg_.health.interval_s > 0 && now >= next_probe_at_[i]) start_probe(i);
+        update_availability(i, "ejection expired");  // passive ejections end on their own
+    }
+}
+
+void Gateway::start_probe(std::size_t i) {
+    auto p = std::make_unique<Probe>();
+    p->upstream = i;
+    p->started = now_s();
+    std::string err;
+    bool in_progress = false;
+    p->fd = net::connect_nonblocking(endpoints_[i], in_progress, err);
+    if (p->fd < 0) {
+        health_[i].on_probe(false);
+        next_probe_at_[i] = now_s() + cfg_.health.interval_s;
+        update_availability(i, "health check connect failed");
+        return;
+    }
+    p->connecting = in_progress;
+    p->out = "GET " + cfg_.health_path + " HTTP/1.1\r\nHost: " + ups_[i].name +
+             "\r\nUser-Agent: prefixgate-health\r\nConnection: close\r\n\r\n";
+    p->handle = std::make_unique<Handle>(Handle{Kind::kProbe, nullptr, false, p.get()});
+    epoll_event ev{};
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+    ev.data.ptr = p->handle.get();
+    if (::epoll_ctl(epfd_, EPOLL_CTL_ADD, p->fd, &ev) < 0) {
+        ::close(p->fd);
+        health_[i].on_probe(false);
+        next_probe_at_[i] = now_s() + cfg_.health.interval_s;
+        return;
+    }
+    Probe* raw = p.get();
+    probes_[i] = std::move(p);
+    if (!in_progress) on_probe(raw, EPOLLOUT);
+}
+
+void Gateway::on_probe(Probe* p, uint32_t events) {
+    const std::size_t i = p->upstream;
+    if (p->connecting) {
+        if (!(events & (EPOLLOUT | EPOLLERR | EPOLLHUP))) return;
+        int soerr = 0;
+        socklen_t len = sizeof(soerr);
+        ::getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &soerr, &len);
+        if (soerr != 0) {
+            finish_probe(i, false, "health check connect failed");
+            return;
+        }
+        p->connecting = false;
+    }
+    while (p->off < p->out.size()) {
+        ssize_t n = ::send(p->fd, p->out.data() + p->off, p->out.size() - p->off, MSG_NOSIGNAL);
+        if (n > 0) {
+            p->off += static_cast<std::size_t>(n);
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n < 0 && errno == EINTR) continue;
+        finish_probe(i, false, "health check write failed");
+        return;
+    }
+    char buf[4096];
+    for (;;) {
+        ssize_t n = ::recv(p->fd, buf, sizeof(buf), 0);
+        if (n > 0) {
+            if (p->in.size() < 8192) p->in.append(buf, static_cast<std::size_t>(n));
+            auto end = http::find_header_end(p->in);
+            if (end != std::string::npos) {
+                http::ResponseHead h;
+                bool ok = http::parse_response_head(std::string_view(p->in).substr(0, end), h) && h.status >= 200 &&
+                          h.status < 300;
+                finish_probe(i, ok, ok ? "health check passed" : "health check returned an error status");
+                return;
+            }
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        if (n < 0 && errno == EINTR) continue;
+        finish_probe(i, false, "health check connection closed");
+        return;
+    }
+}
+
+void Gateway::finish_probe(std::size_t i, bool ok, const char* why) {
+    auto& p = probes_[i];
+    if (p) {
+        if (p->fd >= 0) {
+            ::epoll_ctl(epfd_, EPOLL_CTL_DEL, p->fd, nullptr);
+            ::close(p->fd);
+        }
+        if (p->handle) {
+            p->handle->stale = true;
+            handle_graveyard_.push_back(std::move(p->handle));
+        }
+        p.reset();
+    }
+    health_[i].on_probe(ok);
+    next_probe_at_[i] = now_s() + cfg_.health.interval_s;
+    update_availability(i, why);
+}
+
 std::string Gateway::metrics_json() const {
     std::ostringstream o;
     o << "{\"requests_total\":" << requests_total_ << ",\"responses_local\":" << responses_local_
@@ -786,7 +924,11 @@ std::string Gateway::metrics_json() const {
     for (std::size_t i = 0; i < ups_.size(); ++i) {
         const auto& u = ups_[i];
         if (i) o << ',';
+        const auto& h = health_[i];
         o << "{\"name\":\"" << json_escape(u.name) << "\",\"healthy\":" << (u.healthy ? "true" : "false")
+          << ",\"probe_healthy\":" << (h.probe_healthy() ? "true" : "false")
+          << ",\"ejected\":" << (h.ejected(now_s()) ? "true" : "false") << ",\"ejections\":" << h.ejections()
+          << ",\"probe_failures\":" << h.probe_failures()
           << ",\"inflight\":" << u.inflight << ",\"requests\":" << u.requests << ",\"failures\":" << u.failures << '}';
     }
     o << "]}";

@@ -28,6 +28,9 @@ void usage() {
                  "    --balance-rel F               ... and max > F * min (1.0001)\n"
                  "  --connect-timeout-ms N  --upstream-idle-timeout-ms N  --keepalive-timeout-ms N\n"
                  "  --tenants FILE                  per-tenant rate/concurrency/token limits (JSON)\n"
+                 "  health: --health-path P (/health)  --health-interval-ms N (5000, 0 = off)\n"
+                 "          --health-timeout-ms N (1000)  --unhealthy-threshold N (2)  --healthy-threshold N (2)\n"
+                 "          --eject-after N (3, 0 = off)  --ejection-base-ms N (5000)  --ejection-max-ms N (60000)\n"
                  "  --no-inject-usage               don't add stream_options.include_usage upstream\n"
                  "  --seed N                        RNG seed for p2c\n"
                  "  --quiet                         no access log\n");
@@ -66,6 +69,22 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(std::strtoul(need("--balance-abs").c_str(), nullptr, 10));
         } else if (a == "--balance-rel") {
             cfg.policy.cache.balance_rel_threshold = std::strtod(need("--balance-rel").c_str(), nullptr);
+        } else if (a == "--health-path") {
+            cfg.health_path = need("--health-path");
+        } else if (a == "--health-interval-ms") {
+            cfg.health.interval_s = std::atof(need("--health-interval-ms").c_str()) / 1000.0;
+        } else if (a == "--health-timeout-ms") {
+            cfg.health.timeout_s = std::atof(need("--health-timeout-ms").c_str()) / 1000.0;
+        } else if (a == "--unhealthy-threshold") {
+            cfg.health.unhealthy_threshold = static_cast<uint32_t>(std::atoi(need("--unhealthy-threshold").c_str()));
+        } else if (a == "--healthy-threshold") {
+            cfg.health.healthy_threshold = static_cast<uint32_t>(std::atoi(need("--healthy-threshold").c_str()));
+        } else if (a == "--eject-after") {
+            cfg.health.eject_after = static_cast<uint32_t>(std::atoi(need("--eject-after").c_str()));
+        } else if (a == "--ejection-base-ms") {
+            cfg.health.base_ejection_s = std::atof(need("--ejection-base-ms").c_str()) / 1000.0;
+        } else if (a == "--ejection-max-ms") {
+            cfg.health.max_ejection_s = std::atof(need("--ejection-max-ms").c_str()) / 1000.0;
         } else if (a == "--tenants") {
             cfg.tenants_path = need("--tenants");
         } else if (a == "--no-inject-usage") {

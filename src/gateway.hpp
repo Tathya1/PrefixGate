@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "health.hpp"
 #include "http.hpp"
 #include "limits.hpp"
 #include "net.hpp"
@@ -35,6 +36,8 @@ struct Config {
     int keepalive_timeout_ms = 60000;       // idle keep-alive connections are closed after this
     int upstream_idle_timeout_ms = 300000;  // no upstream bytes for this long -> give up
     std::string tenants_path;                // JSON tenant/limit config; empty = no limits
+    HealthOptions health;                    // active probes + passive outlier ejection
+    std::string health_path = "/health";
     bool inject_stream_usage = true;         // ask upstreams for a usage chunk when metering streams
     bool access_log = true;
 };
@@ -56,12 +59,13 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
-    enum class Kind : uint8_t { kListener, kClient, kUpstream };
+    enum class Kind : uint8_t { kListener, kClient, kUpstream, kProbe };
     enum class Phase : uint8_t { kReadRequest, kConnecting, kProxying, kResponding };
     // How the end of the upstream response body is delimited.
     enum class Framing : uint8_t { kNoBody, kLength, kChunked, kClose };
 
     struct Session;
+    struct Probe;
     // epoll_event.data.ptr points at a Handle. Upstream connections get a fresh Handle each time, and a
     // closed one is only marked stale (freed after the epoll batch): with keep-alive a session can close
     // one upstream socket and open another inside a single batch, and the kernel may even reuse the fd
@@ -70,6 +74,19 @@ private:
         Kind kind;
         Session* session;
         bool stale = false;
+        Probe* probe = nullptr;  // kProbe only
+    };
+
+    // One in-flight active health check (GET <health_path>) against an upstream.
+    struct Probe {
+        std::size_t upstream = 0;
+        int fd = -1;
+        bool connecting = true;
+        std::string out;
+        std::size_t off = 0;
+        std::string in;
+        double started = 0;
+        std::unique_ptr<Handle> handle;
     };
 
     struct Session {
@@ -151,6 +168,14 @@ private:
     void close_session(Session* s);
     void log_request(const Session* s) const;
 
+    // health
+    void schedule_probes();
+    void start_probe(std::size_t i);
+    void on_probe(Probe* p, uint32_t events);
+    void finish_probe(std::size_t i, bool ok, const char* why);
+    void record_upstream_result(int idx, bool ok);
+    void update_availability(std::size_t i, const char* why);
+
     std::string build_upstream_request(const Session& s) const;
     std::string rewrite_response_head(Session& s, const http::ResponseHead& h);
     std::string metrics_json() const;
@@ -165,6 +190,9 @@ private:
     std::vector<Upstream> ups_;
     std::vector<net::Endpoint> endpoints_;
     std::unique_ptr<Policy> policy_;
+    std::vector<HealthState> health_;
+    std::vector<std::unique_ptr<Probe>> probes_;  // per upstream; null when no probe is in flight
+    std::vector<double> next_probe_at_;
     Limits limits_;
     Clock::time_point epoch_ = Clock::now();
 

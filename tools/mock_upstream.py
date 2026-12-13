@@ -24,10 +24,11 @@ import asyncio
 import collections
 import hashlib
 import json
+import os
 import time
 
 STATS = {"requests": 0, "cancelled": 0, "completed": 0, "bytes_in": 0, "prompt_chars": 0, "cached_chars": 0,
-         "last_headers": {}}
+         "health_checks": 0, "last_headers": {}}
 
 
 class PrefixCache:
@@ -123,13 +124,16 @@ class Server:
         except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, ValueError, ConnectionError):
             writer.close()
             return
-        if target != "/stats":  # don't let the test's own stats query overwrite what it inspects
+        if target not in ("/stats", "/health"):  # probes and stats queries are not traffic
             STATS["requests"] += 1
             STATS["bytes_in"] += len(body)
             STATS["last_headers"] = headers
         try:
             if method == "GET" and target == "/health":
-                writer.write(http_response(200, b'{"status":"ok"}', "application/json", args.name))
+                STATS["health_checks"] += 1
+                status = 503 if args.unhealthy_file and os.path.exists(args.unhealthy_file) else 200
+                writer.write(http_response(status, b'{"status":"ok"}' if status == 200 else b'{"status":"loading"}',
+                                           "application/json", args.name))
             elif method == "GET" and target == "/stats":
                 writer.write(http_response(200, json.dumps(STATS).encode(), "application/json", args.name))
             elif method == "POST" and target in ("/v1/chat/completions", "/v1/completions"):
@@ -212,6 +216,8 @@ async def main():
     ap.add_argument("--tpot-ms", type=float, default=5, help="time per output token")
     ap.add_argument("--tokens", type=int, default=16, help="output tokens when the request has no max_tokens")
     ap.add_argument("--stop-after", type=int, default=None, help="stop generating after N tokens (EOS)")
+    ap.add_argument("--unhealthy-file", default=None,
+                    help="while this file exists, /health returns 503 (simulates a replica that is loading)")
     args = ap.parse_args()
     args.name = args.name or f"mock-{args.port}"
     srv = Server(args)

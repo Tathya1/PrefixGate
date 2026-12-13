@@ -18,7 +18,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
     `prompt_estimate + max_tokens`; when the response ends, settle with the actual usage reported
     by the upstream (`usage` in the JSON body or the final SSE chunk), and release the difference.
   - Rejections: 429 with `Retry-After` and an OpenAI-style error body. Counters in `/metrics`.
-- [ ] **2. Health checking and outlier ejection**
+- [x] **2. Health checking and outlier ejection**
   - Active: periodic non-blocking `GET /health` per upstream. `unhealthy_threshold` failures mark an upstream
     down and `healthy_threshold` successes bring it back.
   - Passive: consecutive connect failures eject an upstream for an exponentially growing period.
@@ -51,3 +51,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   (incremental chunked + SSE usage sniffer), request body parsed once (`analyze_request`), gateway injects
   `stream_options.include_usage` when metering. Unit: 54 tests. Integration: 28 tests (8 new in
   `test_limits.py`). Mock gained `--stop-after`.
+- 2026-12-13: step 2 done. `health.{hpp,cpp}` (pure state machine: probe thresholds, ejection with capped
+  exponential backoff), non-blocking probes in the event loop (`Kind::kProbe`, same stale-handle rule),
+  passive signals from connect/read failures and 502/503/504, going DOWN clears the prefix index. Mock
+  gained `--unhealthy-file` and ignores /health in its request stats. Unit: 60. Integration: 33.
