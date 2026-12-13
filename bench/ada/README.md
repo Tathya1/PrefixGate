@@ -1,0 +1,26 @@
+# GPU benchmark on Ada (IIIT Hyderabad HPC)
+
+Scripts for the real-GPU llama.cpp benchmark (`results/m4_llamacpp_gpu.*`). Settings live in
+[`env.sh`](env.sh).
+
+```bash
+# on the login node (has direct internet, no proxy needed)
+git clone https://github.com/Tathya1/PrefixGate ~/PrefixGate && cd ~/PrefixGate
+bash bench/ada/setup_login.sh          # clone llama.cpp at the pinned tag, download + verify the model to /share1
+sbatch bench/ada/build.sbatch          # build PrefixGate (ctest must pass) and llama.cpp with CUDA; no GPU used
+sbatch bench/ada/bench.sbatch          # 1 GPU: smoke test, then 5 policies x 3 runs
+```
+
+What these scripts rely on. All of it was checked on the cluster on 2026-12-13. The
+[wiki](https://hpc.iiit.ac.in/wiki/) still describes the old `u18` modules and partitions.
+
+- Slurm account `irel` (QoS `normal`), partition `u22` (Ubuntu 22.04 compute nodes), RTX 2080 Ti nodes
+  selected with `--constraint=2080ti`. `u22-cpu` is not open to `irel`, so the build job runs on a `u22`
+  node without requesting a GPU.
+- Modules `u22/cmake/3.31.7` and `u22/cuda/12.6`. The node driver (580) supports CUDA 13.0 and below. The
+  login node runs Rocky Linux 9, so binaries are built on a compute node.
+- `/share1` is mounted on the login node only. The benchmark job stages the model from the same pinned
+  Hugging Face revision into node-local `/scratch`, which is purged after 7 days, and checks it against the
+  same SHA-256. Compute nodes also have direct internet.
+- The benchmark job refuses to run unless `build.sbatch` recorded a passing `ctest` (exit code 0, both
+  the unit and integration suites registered) for the current code revision.
