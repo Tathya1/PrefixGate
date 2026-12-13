@@ -1,0 +1,138 @@
+{
+ "config": {
+  "name": "m4_overhead",
+  "gateway": "build/prefixgate",
+  "upstream_ms": 20,
+  "concurrency": [
+   1,
+   4,
+   16
+  ],
+  "seconds": 10.0,
+  "warmup": 2,
+  "targets": [
+   "direct",
+   "prefixgate",
+   "prefixgate+",
+   "litellm"
+  ]
+ },
+ "results": {
+  "direct": {
+   "1": {
+    "n": 471,
+    "errors": 0,
+    "p50_ms": 21.1,
+    "p90_ms": 21.35,
+    "p99_ms": 22.75,
+    "mean_ms": 21.16,
+    "req_per_s": 47.1
+   },
+   "4": {
+    "n": 1796,
+    "errors": 0,
+    "p50_ms": 22.13,
+    "p90_ms": 23.06,
+    "p99_ms": 25.06,
+    "mean_ms": 22.23,
+    "req_per_s": 179.6
+   },
+   "16": {
+    "n": 7218,
+    "errors": 0,
+    "p50_ms": 21.8,
+    "p90_ms": 23.73,
+    "p99_ms": 26.36,
+    "mean_ms": 22.11,
+    "req_per_s": 721.8
+   }
+  },
+  "prefixgate": {
+   "1": {
+    "n": 470,
+    "errors": 0,
+    "p50_ms": 21.13,
+    "p90_ms": 21.44,
+    "p99_ms": 24.36,
+    "mean_ms": 21.23,
+    "req_per_s": 47.0
+   },
+   "4": {
+    "n": 1836,
+    "errors": 0,
+    "p50_ms": 21.59,
+    "p90_ms": 22.33,
+    "p99_ms": 24.36,
+    "mean_ms": 21.72,
+    "req_per_s": 183.6
+   },
+   "16": {
+    "n": 7287,
+    "errors": 0,
+    "p50_ms": 21.68,
+    "p90_ms": 22.99,
+    "p99_ms": 25.77,
+    "mean_ms": 21.9,
+    "req_per_s": 728.7
+   }
+  },
+  "prefixgate+": {
+   "1": {
+    "n": 461,
+    "errors": 0,
+    "p50_ms": 21.4,
+    "p90_ms": 22.45,
+    "p99_ms": 24.62,
+    "mean_ms": 21.64,
+    "req_per_s": 46.1
+   },
+   "4": {
+    "n": 1800,
+    "errors": 0,
+    "p50_ms": 21.97,
+    "p90_ms": 23.15,
+    "p99_ms": 25.54,
+    "mean_ms": 22.18,
+    "req_per_s": 180.0
+   },
+   "16": {
+    "n": 7088,
+    "errors": 0,
+    "p50_ms": 22.29,
+    "p90_ms": 23.84,
+    "p99_ms": 26.19,
+    "mean_ms": 22.51,
+    "req_per_s": 708.8
+   }
+  },
+  "litellm": {
+   "1": {
+    "n": 217,
+    "errors": 0,
+    "p50_ms": 44.54,
+    "p90_ms": 51.91,
+    "p99_ms": 73.12,
+    "mean_ms": 46.0,
+    "req_per_s": 21.7
+   },
+   "4": {
+    "n": 464,
+    "errors": 0,
+    "p50_ms": 81.9,
+    "p90_ms": 100.04,
+    "p99_ms": 114.96,
+    "mean_ms": 85.07,
+    "req_per_s": 46.4
+   },
+   "16": {
+    "n": 768,
+    "errors": 0,
+    "p50_ms": 197.66,
+    "p90_ms": 230.19,
+    "p99_ms": 280.5,
+    "mean_ms": 204.04,
+    "req_per_s": 76.8
+   }
+  }
+ }
+}

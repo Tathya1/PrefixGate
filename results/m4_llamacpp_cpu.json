@@ -1,0 +1,454 @@
+{
+ "config": {
+  "policies": [
+   "round_robin",
+   "least_inflight",
+   "p2c",
+   "cache_aware",
+   "cache_aware@balance-abs=2",
+   "cache_aware@balance-abs=4"
+  ],
+  "repeats": 3,
+  "replicas": 2,
+  "users": 8,
+  "conversations": 2,
+  "turns": 4,
+  "apps": 4,
+  "think_s": 0.3,
+  "ttft_ms": 10,
+  "prefill_us_per_char": 62.5,
+  "tpot_ms": 30,
+  "block_chars": 64,
+  "cache_blocks": 1000,
+  "upstream_cmd": "llama-server -m rand-125m.gguf --port {port} -c 16384 -np 4 -t 1 --chat-template chatml",
+  "model": "rand",
+  "startup_timeout": 120,
+  "note": "Real llama.cpp server (llama-server built from source at commit f5a555c, CPU, 1 thread per replica on a 2-vCPU VM shared with the gateway and load generator). Model: a 125M-parameter llama-architecture GGUF with randomly initialised weights and the real LLaMA SentencePiece tokenizer (tools/random_gguf.py), because the benchmark VM could not download trained weights. Generated text is noise; tokenization, prefill/decode cost and llama-server's slot and prompt-cache behaviour are real.",
+  "llama_cpp_commit": "f5a555c"
+ },
+ "results": {
+  "round_robin": [
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 43.0,
+    "req_per_s": 1.49,
+    "ttft_ms": {
+     "p50": 1819.5,
+     "p90": 6398.5,
+     "p99": 8894.5,
+     "mean": 2680.0
+    },
+    "e2e_ms": {
+     "p50": 4148.1,
+     "p99": 9317.7
+    },
+    "prompt_tokens": 55084,
+    "cached_tokens": 33995,
+    "cache_hit_rate": 0.6171,
+    "routes": {
+     "load": 64
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 39.85,
+    "req_per_s": 1.61,
+    "ttft_ms": {
+     "p50": 1449.3,
+     "p90": 5731.0,
+     "p99": 7670.3,
+     "mean": 2634.7
+    },
+    "e2e_ms": {
+     "p50": 2745.0,
+     "p99": 11042.0
+    },
+    "prompt_tokens": 54838,
+    "cached_tokens": 33584,
+    "cache_hit_rate": 0.6124,
+    "routes": {
+     "load": 64
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 41.4,
+    "req_per_s": 1.55,
+    "ttft_ms": {
+     "p50": 1785.9,
+     "p90": 5557.0,
+     "p99": 6242.4,
+     "mean": 2484.6
+    },
+    "e2e_ms": {
+     "p50": 4050.4,
+     "p99": 8406.6
+    },
+    "prompt_tokens": 54564,
+    "cached_tokens": 33826,
+    "cache_hit_rate": 0.6199,
+    "routes": {
+     "load": 64
+    }
+   }
+  ],
+  "least_inflight": [
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 35.68,
+    "req_per_s": 1.79,
+    "ttft_ms": {
+     "p50": 2090.7,
+     "p90": 6716.4,
+     "p99": 7257.1,
+     "mean": 2712.3
+    },
+    "e2e_ms": {
+     "p50": 3202.0,
+     "p99": 7601.4
+    },
+    "prompt_tokens": 55084,
+    "cached_tokens": 37761,
+    "cache_hit_rate": 0.6855,
+    "routes": {
+     "load": 64
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 29.73,
+    "req_per_s": 2.15,
+    "ttft_ms": {
+     "p50": 2021.3,
+     "p90": 3615.0,
+     "p99": 6060.1,
+     "mean": 2137.7
+    },
+    "e2e_ms": {
+     "p50": 3002.5,
+     "p99": 6351.5
+    },
+    "prompt_tokens": 54838,
+    "cached_tokens": 37904,
+    "cache_hit_rate": 0.6912,
+    "routes": {
+     "load": 64
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 34.84,
+    "req_per_s": 1.84,
+    "ttft_ms": {
+     "p50": 2317.8,
+     "p90": 4880.4,
+     "p99": 6346.3,
+     "mean": 2617.5
+    },
+    "e2e_ms": {
+     "p50": 3331.8,
+     "p99": 6644.4
+    },
+    "prompt_tokens": 54564,
+    "cached_tokens": 37194,
+    "cache_hit_rate": 0.6817,
+    "routes": {
+     "load": 64
+    }
+   }
+  ],
+  "p2c": [
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 29.22,
+    "req_per_s": 2.19,
+    "ttft_ms": {
+     "p50": 1883.7,
+     "p90": 3819.1,
+     "p99": 7166.9,
+     "mean": 2208.5
+    },
+    "e2e_ms": {
+     "p50": 2911.0,
+     "p99": 7488.9
+    },
+    "prompt_tokens": 55084,
+    "cached_tokens": 38943,
+    "cache_hit_rate": 0.707,
+    "routes": {
+     "load": 64
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 27.8,
+    "req_per_s": 2.3,
+    "ttft_ms": {
+     "p50": 1821.6,
+     "p90": 3792.8,
+     "p99": 5223.8,
+     "mean": 1976.4
+    },
+    "e2e_ms": {
+     "p50": 2689.0,
+     "p99": 5480.4
+    },
+    "prompt_tokens": 54838,
+    "cached_tokens": 37693,
+    "cache_hit_rate": 0.6874,
+    "routes": {
+     "load": 64
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 29.01,
+    "req_per_s": 2.21,
+    "ttft_ms": {
+     "p50": 1905.3,
+     "p90": 4507.5,
+     "p99": 5418.1,
+     "mean": 2088.6
+    },
+    "e2e_ms": {
+     "p50": 2985.9,
+     "p99": 5676.2
+    },
+    "prompt_tokens": 54564,
+    "cached_tokens": 37908,
+    "cache_hit_rate": 0.6947,
+    "routes": {
+     "load": 64
+    }
+   }
+  ],
+  "cache_aware": [
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 42.28,
+    "req_per_s": 1.51,
+    "ttft_ms": {
+     "p50": 1979.8,
+     "p90": 5129.4,
+     "p99": 7667.9,
+     "mean": 2615.9
+    },
+    "e2e_ms": {
+     "p50": 3897.7,
+     "p99": 10284.7
+    },
+    "prompt_tokens": 55084,
+    "cached_tokens": 37739,
+    "cache_hit_rate": 0.6851,
+    "routes": {
+     "cache_hit": 60,
+     "cache_miss": 4
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 26.95,
+    "req_per_s": 2.38,
+    "ttft_ms": {
+     "p50": 1502.1,
+     "p90": 2933.7,
+     "p99": 6647.0,
+     "mean": 1869.4
+    },
+    "e2e_ms": {
+     "p50": 2520.4,
+     "p99": 6951.9
+    },
+    "prompt_tokens": 54838,
+    "cached_tokens": 40624,
+    "cache_hit_rate": 0.7408,
+    "routes": {
+     "cache_hit": 60,
+     "cache_miss": 4
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 40.27,
+    "req_per_s": 1.59,
+    "ttft_ms": {
+     "p50": 2575.1,
+     "p90": 5377.1,
+     "p99": 7170.6,
+     "mean": 2610.4
+    },
+    "e2e_ms": {
+     "p50": 3839.0,
+     "p99": 8667.6
+    },
+    "prompt_tokens": 54564,
+    "cached_tokens": 39256,
+    "cache_hit_rate": 0.7194,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 60
+    }
+   }
+  ],
+  "cache_aware@balance-abs=2": [
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 27.75,
+    "req_per_s": 2.31,
+    "ttft_ms": {
+     "p50": 1550.2,
+     "p90": 3359.0,
+     "p99": 6389.8,
+     "mean": 1928.6
+    },
+    "e2e_ms": {
+     "p50": 2191.2,
+     "p99": 6658.1
+    },
+    "prompt_tokens": 55084,
+    "cached_tokens": 38216,
+    "cache_hit_rate": 0.6938,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 34,
+     "imbalanced": 26
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 25.95,
+    "req_per_s": 2.47,
+    "ttft_ms": {
+     "p50": 1195.2,
+     "p90": 2733.7,
+     "p99": 5512.2,
+     "mean": 1653.4
+    },
+    "e2e_ms": {
+     "p50": 2221.4,
+     "p99": 6685.2
+    },
+    "prompt_tokens": 54838,
+    "cached_tokens": 40460,
+    "cache_hit_rate": 0.7378,
+    "routes": {
+     "imbalanced": 26,
+     "cache_miss": 3,
+     "cache_hit": 35
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 28.94,
+    "req_per_s": 2.21,
+    "ttft_ms": {
+     "p50": 1843.9,
+     "p90": 4715.8,
+     "p99": 5971.9,
+     "mean": 2249.0
+    },
+    "e2e_ms": {
+     "p50": 2683.4,
+     "p99": 6238.0
+    },
+    "prompt_tokens": 54564,
+    "cached_tokens": 37968,
+    "cache_hit_rate": 0.6958,
+    "routes": {
+     "cache_miss": 3,
+     "cache_hit": 49,
+     "imbalanced": 12
+    }
+   }
+  ],
+  "cache_aware@balance-abs=4": [
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 29.29,
+    "req_per_s": 2.19,
+    "ttft_ms": {
+     "p50": 1606.6,
+     "p90": 3689.7,
+     "p99": 6515.2,
+     "mean": 2072.1
+    },
+    "e2e_ms": {
+     "p50": 2666.6,
+     "p99": 6825.6
+    },
+    "prompt_tokens": 55084,
+    "cached_tokens": 39801,
+    "cache_hit_rate": 0.7226,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 59,
+     "imbalanced": 1
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 28.41,
+    "req_per_s": 2.25,
+    "ttft_ms": {
+     "p50": 1335.5,
+     "p90": 3664.3,
+     "p99": 5150.1,
+     "mean": 1796.2
+    },
+    "e2e_ms": {
+     "p50": 2562.2,
+     "p99": 5414.4
+    },
+    "prompt_tokens": 54838,
+    "cached_tokens": 39234,
+    "cache_hit_rate": 0.7155,
+    "routes": {
+     "cache_hit": 53,
+     "cache_miss": 4,
+     "imbalanced": 7
+    }
+   },
+   {
+    "requests": 64,
+    "errors": 0,
+    "wall_s": 24.56,
+    "req_per_s": 2.61,
+    "ttft_ms": {
+     "p50": 1424.0,
+     "p90": 2432.1,
+     "p99": 5076.0,
+     "mean": 1628.5
+    },
+    "e2e_ms": {
+     "p50": 2272.5,
+     "p99": 5347.4
+    },
+    "prompt_tokens": 54564,
+    "cached_tokens": 39833,
+    "cache_hit_rate": 0.73,
+    "routes": {
+     "cache_hit": 58,
+     "cache_miss": 4,
+     "imbalanced": 2
+    }
+   }
+  ]
+ }
+}

@@ -78,8 +78,12 @@ def run_once(args, policy, seed):
             if args.upstream_cmd:
                 wait_healthy(p, timeout=args.startup_timeout)
         gport = free_port()
-        gw = [args.gateway, "--listen", f"127.0.0.1:{gport}", "--policy", policy, "--quiet",
+        name, _, opts = policy.partition("@")  # e.g. cache_aware@balance-abs=4,cache-threshold=0.3
+        gw = [args.gateway, "--listen", f"127.0.0.1:{gport}", "--policy", name, "--quiet",
               "--block-chars", str(args.block_chars), "--cache-capacity-blocks", str(args.cache_blocks)]
+        for kv in filter(None, opts.split(",")):
+            k, _, v = kv.partition("=")
+            gw += [f"--{k}", v]
         for p in ports:
             gw += ["--upstream", f"127.0.0.1:{p}"]
         procs.append(subprocess.Popen(gw, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
@@ -104,7 +108,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gateway", default=os.path.join(ROOT, "build", "prefixgate"))
     ap.add_argument("--name", default="bench")
-    ap.add_argument("--policies", nargs="*", default=POLICIES)
+    ap.add_argument("--policies", nargs="*", default=POLICIES,
+                    help="policy names; POLICY@flag=value,... passes gateway flags (e.g. cache_aware@balance-abs=4)")
+    ap.add_argument("--append", action="store_true",
+                    help="add these policies to an existing results/<name>.json and regenerate the report")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--replicas", type=int, default=4)
     ap.add_argument("--users", type=int, default=32)
@@ -122,9 +129,14 @@ def main():
                     help="command to start one real replica, with {port} placeholder (default: the mock)")
     ap.add_argument("--model", default="mock")
     ap.add_argument("--startup-timeout", type=float, default=120)
+    ap.add_argument("--note", default="", help="extra line for the report (e.g. what the model is)")
     args = ap.parse_args()
 
     results = {}
+    path = os.path.join(ROOT, "results", f"{args.name}.json")
+    if args.append and os.path.exists(path):
+        with open(path) as f:
+            results = json.load(f)["results"]
     for policy in args.policies:
         runs = []
         for r in range(args.repeats):
@@ -139,20 +151,28 @@ def main():
         return statistics.median(vals)
 
     os.makedirs(os.path.join(ROOT, "results"), exist_ok=True)
-    config = {k: v for k, v in vars(args).items() if k not in ("gateway", "name", "policies")}
-    with open(os.path.join(ROOT, "results", f"{args.name}.json"), "w") as f:
+    config = {k: v for k, v in vars(args).items() if k not in ("gateway", "name", "append")}
+    config["policies"] = list(results)
+    with open(path, "w") as f:
         json.dump({"config": config, "results": results}, f, indent=1)
 
-    base = "round_robin" if "round_robin" in results else args.policies[0]
-    lines = [f"# Benchmark: {args.name}", "",
-             f"Medians of {args.repeats} runs. {args.replicas} mock replicas, {args.users} concurrent users, "
-             f"{args.conversations} conversations x {args.turns} turns each, {args.apps} shared system prompts. "
-             f"Mock model: prefill {args.prefill_us_per_char} us/uncached char, TPOT {args.tpot_ms} ms, "
-             f"prefix cache {args.cache_blocks} blocks x {args.block_chars} chars per replica.", "",
-             "| Policy | TTFT p50 (ms) | TTFT p90 (ms) | TTFT p99 (ms) | p99 range over runs (ms) | Mean TTFT (ms) "
-             "| Prompt cache hit | Req/s |",
-             "|---|---|---|---|---|---|---|---|"]
-    for p in args.policies:
+    base = "round_robin" if "round_robin" in results else next(iter(results))
+    workload = (f"{args.users} concurrent users, {args.conversations} conversations x {args.turns} turns each, "
+                f"{args.apps} shared system prompts.")
+    if args.upstream_cmd:
+        replicas = (f"Medians of {args.repeats} runs. {args.replicas} real replicas, each restarted (cold cache) "
+                    f"before every run with `{args.upstream_cmd}`. {workload}")
+    else:
+        replicas = (f"Medians of {args.repeats} runs. {args.replicas} mock replicas, {workload} "
+                    f"Mock model: prefill {args.prefill_us_per_char} us/uncached char, TPOT {args.tpot_ms} ms, "
+                    f"prefix cache {args.cache_blocks} blocks x {args.block_chars} chars per replica.")
+    lines = [f"# Benchmark: {args.name}", "", replicas, ""]
+    if args.note:
+        lines += [args.note, ""]
+    lines += ["| Policy | TTFT p50 (ms) | TTFT p90 (ms) | TTFT p99 (ms) | p99 range over runs (ms) | Mean TTFT (ms) "
+              "| Prompt cache hit | Req/s |",
+              "|---|---|---|---|---|---|---|---|"]
+    for p in results:
         lines.append(f"| {p} | {med(p, lambda x: x['ttft_ms']['p50'])} | {med(p, lambda x: x['ttft_ms']['p90'])} | "
                      f"{med(p, lambda x: x['ttft_ms']['p99'])} | "
                      f"{min(x['ttft_ms']['p99'] for x in results[p])}-{max(x['ttft_ms']['p99'] for x in results[p])} | "

@@ -110,10 +110,15 @@ class Server:
 
     async def prefill(self, req):
         text = prompt_text(req)
-        async with self.gpu:  # prefill is compute-bound: one at a time
+        if self.args.concurrent:  # fixed latency, no queueing (for measuring a proxy's own overhead)
             cached = self.cache.lookup_and_insert(text)
             uncached = len(text) - cached
             await asyncio.sleep((self.args.ttft_ms + uncached * self.args.prefill_us_per_char / 1000.0) / 1000.0)
+        else:
+            async with self.gpu:  # prefill is compute-bound: one at a time
+                cached = self.cache.lookup_and_insert(text)
+                uncached = len(text) - cached
+                await asyncio.sleep((self.args.ttft_ms + uncached * self.args.prefill_us_per_char / 1000.0) / 1000.0)
         STATS["prompt_chars"] += len(text)
         STATS["cached_chars"] += cached
         return len(text), cached
@@ -222,6 +227,8 @@ async def main():
     ap.add_argument("--block-chars", type=int, default=64)
     ap.add_argument("--cache-blocks", type=int, default=4096, help="prefix cache capacity in blocks")
     ap.add_argument("--tpot-ms", type=float, default=5, help="time per output token")
+    ap.add_argument("--concurrent", action="store_true",
+                    help="serve prefills concurrently instead of one at a time (fixed-latency upstream)")
     ap.add_argument("--tokens", type=int, default=16, help="output tokens when the request has no max_tokens")
     ap.add_argument("--stop-after", type=int, default=None, help="stop generating after N tokens (EOS)")
     ap.add_argument("--fail-status", type=int, default=0, help="answer completions with this HTTP status")
