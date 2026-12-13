@@ -43,7 +43,7 @@ fetch_model() {
     echo "model already present and verified: $path"
     return 0
   fi
-  curl -fL --retry 3 -o "$path.part" "$MODEL_URL"
+  curl -fsSL --retry 3 -o "$path.part" "$MODEL_URL"
   echo "$MODEL_SHA256  $path.part" | sha256sum -c --quiet || { rm -f "$path.part"; echo "SHA-256 mismatch" >&2; return 1; }
   mv "$path.part" "$path"
   echo "model downloaded and verified: $path"

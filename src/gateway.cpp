@@ -814,7 +814,9 @@ void Gateway::on_upstream_eof(Session* s) {
 
 std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead& h) {
     // Work out how the body is delimited (RFC 9112 §6.3).
-    std::optional<uint64_t> clen;
+    // A flag + value rather than std::optional: GCC 11 reports a false -Wmaybe-uninitialized on *clen.
+    bool has_clen = false;
+    uint64_t clen = 0;
     bool chunked = false;
     bool event_stream = false;
     std::string ctype;
@@ -827,8 +829,9 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
         if (http::iequals(hd.name, "content-length")) {
             try {
                 clen = std::stoull(hd.value);
+                has_clen = true;
             } catch (...) {
-                clen.reset();
+                has_clen = false;
             }
         }
     }
@@ -837,9 +840,9 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
         s.framing = Framing::kNoBody;
     } else if (chunked) {
         s.framing = Framing::kChunked;
-    } else if (clen) {
+    } else if (has_clen) {
         s.framing = Framing::kLength;
-        s.body_expected = *clen;
+        s.body_expected = clen;
     } else {
         s.framing = Framing::kClose;
         // The body ends when the upstream closes. To keep the client connection, re-frame it as chunked
