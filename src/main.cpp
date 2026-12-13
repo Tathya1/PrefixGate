@@ -29,6 +29,7 @@ void usage() {
                  "    --balance-rel F               ... and max > F * min (1.0001)\n"
                  "  --connect-timeout-ms N  --upstream-idle-timeout-ms N  --keepalive-timeout-ms N\n"
                  "  --tenants FILE                  per-tenant rate/concurrency/token limits (JSON)\n"
+                 "  --idempotency-ttl-s N (86400)  --idempotency-max-keys N (100000)  --idempotency-max-body N (1 MiB)\n"
                  "  --max-attempts N                tries per request on different upstreams (2); after the\n"
                  "                                  request was sent, only with Idempotency-Key or GET/HEAD\n"
                  "  health: --health-path P (/health)  --health-interval-ms N (5000, 0 = off)\n"
@@ -72,6 +73,12 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(std::strtoul(need("--balance-abs").c_str(), nullptr, 10));
         } else if (a == "--balance-rel") {
             cfg.policy.cache.balance_rel_threshold = std::strtod(need("--balance-rel").c_str(), nullptr);
+        } else if (a == "--idempotency-ttl-s") {
+            cfg.idempotency.ttl_s = std::atof(need("--idempotency-ttl-s").c_str());
+        } else if (a == "--idempotency-max-keys") {
+            cfg.idempotency.max_keys = std::strtoull(need("--idempotency-max-keys").c_str(), nullptr, 10);
+        } else if (a == "--idempotency-max-body") {
+            cfg.idempotency.max_body = std::strtoull(need("--idempotency-max-body").c_str(), nullptr, 10);
         } else if (a == "--max-attempts") {
             cfg.max_attempts = std::max(1, std::atoi(need("--max-attempts").c_str()));
         } else if (a == "--health-path") {

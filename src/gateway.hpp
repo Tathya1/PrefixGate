@@ -18,6 +18,7 @@
 
 #include "health.hpp"
 #include "http.hpp"
+#include "idempotency.hpp"
 #include "limits.hpp"
 #include "net.hpp"
 #include "prompt.hpp"
@@ -39,6 +40,7 @@ struct Config {
     HealthOptions health;                    // active probes + passive outlier ejection
     std::string health_path = "/health";
     int max_attempts = 2;                    // per request, across different upstreams
+    IdempotencyStore::Options idempotency;
     bool inject_stream_usage = true;         // ask upstreams for a usage chunk when metering streams
     bool access_log = true;
 };
@@ -114,6 +116,17 @@ private:
         uint64_t reserved_tokens = 0;
         bool admitted = false;
         UsageSniffer sniffer;
+        // Idempotency-Key handling: the key is held while this request runs; the decoded response is
+        // captured so it can be replayed.
+        bool idem_active = false;
+        std::string idem_scope, idem_key;
+        uint64_t idem_fp = 0;
+        bool capture_ok = false;
+        bool capture_chunked = false;
+        ChunkedDecoder capture_dechunk;
+        std::string capture;
+        std::string capture_ctype;
+        bool body_complete = false;  // the upstream body ended where its framing said it would
 
         std::string to_upstream;
         std::size_t to_upstream_off = 0;
@@ -163,6 +176,9 @@ private:
     void respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive,
                        std::vector<http::Header> extra = {});
     bool admit(Session* s);   // false if a rejection response was sent
+    bool begin_idempotency(Session* s, std::string_view key);  // false if it already answered the client
+    void finish_idempotency(Session* s, bool response_delivered);
+    void respond_raw(Session* s, int code, std::string response);
     void settle(Session* s);  // charge the tenant for an admitted request (idempotent)
     double now_s() const;
     // Upstream attempt failed before the response started. `sent`: the upstream may have received the
@@ -201,6 +217,7 @@ private:
     std::vector<std::unique_ptr<Probe>> probes_;  // per upstream; null when no probe is in flight
     std::vector<double> next_probe_at_;
     Limits limits_;
+    IdempotencyStore idem_;
     Clock::time_point epoch_ = Clock::now();
 
     std::unordered_map<uint64_t, std::unique_ptr<Session>> sessions_;

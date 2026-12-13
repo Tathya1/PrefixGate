@@ -77,7 +77,7 @@ bool header_has_token(std::string_view value, std::string_view token) {
 
 }  // namespace
 
-Gateway::Gateway(Config cfg) : cfg_(std::move(cfg)) {}
+Gateway::Gateway(Config cfg) : cfg_(std::move(cfg)), idem_(cfg_.idempotency) {}
 
 Gateway::~Gateway() {
     for (auto& [id, s] : sessions_) {
@@ -276,8 +276,73 @@ void Gateway::handle_request(Session* s) {
         return;
     }
     if (s->req.method == "POST") s->info = analyze_request(path, s->req.body);
-    if (!admit(s)) return;
+    if (s->req.method == "POST") {
+        if (auto key = s->req.header("idempotency-key")) {
+            if (!begin_idempotency(s, *key)) return;  // replayed, or rejected
+        }
+    }
+    if (!admit(s)) {
+        finish_idempotency(s, false);  // the request never ran: free the key
+        return;
+    }
     dispatch(s);
+}
+
+bool Gateway::begin_idempotency(Session* s, std::string_view key) {
+    if (key.empty() || key.size() > IdempotencyStore::kMaxKeyLength) {
+        respond_local(s, 400, error_json("invalid_request", "Idempotency-Key must be 1-255 characters"), true);
+        return false;
+    }
+    Tenant* t = limits_.resolve(s->req.header("authorization"));
+    std::string scope = t ? t->cfg.name : std::string{};
+    // Fingerprint the request as the client sent it (before any gateway rewrite of the body).
+    uint64_t fp = IdempotencyStore::fingerprint(s->req.method, s->req.target, s->req.body);
+    auto l = idem_.begin(scope, key, fp, now_s());
+    switch (l.outcome) {
+        case IdempotencyStore::Outcome::kNew:
+            s->idem_active = true;
+            s->idem_scope = std::move(scope);
+            s->idem_key = std::string(key);
+            s->idem_fp = fp;
+            return true;
+        case IdempotencyStore::Outcome::kInFlight:
+            respond_local(s, 409,
+                          error_json("idempotency_conflict",
+                                     "a request with this Idempotency-Key is still in progress; retry later"),
+                          true);
+            return false;
+        case IdempotencyStore::Outcome::kMismatch:
+            respond_local(s, 422,
+                          error_json("idempotency_key_reused",
+                                     "this Idempotency-Key was used for a different request"),
+                          true);
+            return false;
+        case IdempotencyStore::Outcome::kReplay: {
+            const StoredResponse& r = *l.response;
+            std::string out = "HTTP/1.1 " + std::to_string(r.status) + ' ' + http::status_reason(r.status) + "\r\n";
+            if (!r.content_type.empty()) out += "Content-Type: " + r.content_type + "\r\n";
+            out += "Content-Length: " + std::to_string(r.body.size()) + "\r\n";
+            out += "Idempotent-Replayed: true\r\nX-Request-Id: " + s->request_id + "\r\n";
+            out += s->keep_alive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n";
+            out += r.body;
+            respond_raw(s, r.status, std::move(out));
+            return false;
+        }
+    }
+    return false;
+}
+
+void Gateway::finish_idempotency(Session* s, bool response_delivered) {
+    if (!s->idem_active) return;
+    s->idem_active = false;
+    const bool complete = response_delivered && s->up_head_done && s->up_eof && s->body_complete &&
+                          s->status_sent < 500 && s->capture_ok;
+    if (complete) {
+        idem_.complete(s->idem_scope, s->idem_key, StoredResponse{s->status_sent, s->capture_ctype, std::move(s->capture)},
+                       now_s());
+    } else {
+        idem_.abort(s->idem_scope, s->idem_key);  // nothing reusable happened: the client may retry the key
+    }
 }
 
 double Gateway::now_s() const {
@@ -337,12 +402,16 @@ void Gateway::settle(Session* s) {
 
 void Gateway::respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive,
                             std::vector<http::Header> extra) {
-    ++responses_local_;
     if (!allow_keep_alive) s->keep_alive = false;
+    extra.push_back({"X-Request-Id", s->request_id.empty() ? "-" : s->request_id});
+    respond_raw(s, code, http::make_json_response(code, json, extra, s->keep_alive));
+}
+
+void Gateway::respond_raw(Session* s, int code, std::string response) {
+    ++responses_local_;
     s->phase = Phase::kResponding;
     s->status_sent = code;
-    extra.push_back({"X-Request-Id", s->request_id.empty() ? "-" : s->request_id});
-    s->to_client = http::make_json_response(code, json, extra, s->keep_alive);
+    s->to_client = std::move(response);
     s->to_client_off = 0;
     s->close_after_flush = true;  // "this response ends after the flush"; finish_request decides reuse
     flush_client(s);
@@ -377,6 +446,7 @@ void Gateway::flush_client(Session* s) {
 }
 
 void Gateway::finish_request(Session* s) {
+    finish_idempotency(s, /*response_delivered=*/s->phase == Phase::kProxying && s->up_eof);
     settle(s);
     log_request(s);
     close_upstream(s);
@@ -613,6 +683,24 @@ void Gateway::read_upstream(Session* s) {
 void Gateway::on_upstream_body(Session* s, std::string_view data) {
     s->body_seen += data.size();
     if (s->sniffer.active()) s->sniffer.feed(data);  // a copy for metering; the relay is untouched
+    if (s->idem_active && s->capture_ok) {
+        const std::size_t limit = cfg_.idempotency.max_body;
+        auto add = [s, limit](std::string_view d) {
+            if (!s->capture_ok) return;
+            if (s->capture.size() + d.size() > limit) {
+                s->capture_ok = false;  // too big to replay; the key will be released
+                std::string().swap(s->capture);
+                return;
+            }
+            s->capture.append(d);
+        };
+        if (s->capture_chunked) {
+            s->capture_dechunk.feed(data, add);
+            if (!s->capture_dechunk.ok()) s->capture_ok = false;
+        } else {
+            add(data);
+        }
+    }
     if (s->framing == Framing::kChunked) {
         s->chunk_tail.append(data);
         if (s->chunk_tail.size() > 5) s->chunk_tail.erase(0, s->chunk_tail.size() - 5);
@@ -637,18 +725,20 @@ void Gateway::on_upstream_eof(Session* s) {
     s->sniffer.finish();
     close_upstream(s);  // the upstream's job is done; free its socket now
     // Only reuse the client connection if the response body is provably complete.
+    s->body_complete = true;
     switch (s->framing) {
         case Framing::kNoBody: break;
         case Framing::kLength:
-            if (s->body_seen != s->body_expected) s->keep_alive = false;  // truncated upstream response
+            if (s->body_seen != s->body_expected) s->body_complete = false;  // truncated upstream response
             break;
         case Framing::kChunked:
-            if (s->chunk_tail != "0\r\n\r\n") s->keep_alive = false;  // truncated (or uses trailers)
+            if (s->chunk_tail != "0\r\n\r\n") s->body_complete = false;  // truncated (or uses trailers)
             break;
         case Framing::kClose:
             if (s->reframe_chunked) s->to_client += "0\r\n\r\n";
             break;
     }
+    if (!s->body_complete) s->keep_alive = false;
     flush_client(s);  // finishes the request once everything is delivered
 }
 
@@ -657,10 +747,13 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
     std::optional<uint64_t> clen;
     bool chunked = false;
     bool event_stream = false;
+    std::string ctype;
     for (const auto& hd : h.headers) {
         if (http::iequals(hd.name, "transfer-encoding") && header_has_token(hd.value, "chunked")) chunked = true;
-        if (http::iequals(hd.name, "content-type") && hd.value.find("text/event-stream") != std::string::npos)
-            event_stream = true;
+        if (http::iequals(hd.name, "content-type")) {
+            ctype = hd.value;
+            if (hd.value.find("text/event-stream") != std::string::npos) event_stream = true;
+        }
         if (http::iequals(hd.name, "content-length")) {
             try {
                 clen = std::stoull(hd.value);
@@ -688,6 +781,12 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
         }
     }
     if (s.admitted && s.framing != Framing::kNoBody && h.status < 400) s.sniffer.begin(chunked, event_stream);
+    if (s.idem_active) {
+        s.capture_ok = true;
+        s.capture_chunked = s.framing == Framing::kChunked;
+        s.capture_ctype = ctype;
+        s.capture.clear();
+    }
 
     std::string out;
     out.reserve(320);
@@ -814,6 +913,7 @@ void Gateway::close_upstream(Session* s) {
 void Gateway::close_session(Session* s) {
     if (s->dead) return;
     s->dead = true;
+    finish_idempotency(s, false);
     settle(s);
     if (s->have_request && !s->req.method.empty()) log_request(s);
     if (s->cfd >= 0) {
@@ -867,6 +967,7 @@ void Gateway::schedule_probes() {
         if (!probes_[i] && cfg_.health.interval_s > 0 && now >= next_probe_at_[i]) start_probe(i);
         update_availability(i, "ejection expired");  // passive ejections end on their own
     }
+    idem_.expire(now);
 }
 
 void Gateway::start_probe(std::size_t i) {
@@ -974,6 +1075,9 @@ std::string Gateway::metrics_json() const {
     auto extra = policy_->metrics_fields();
     if (!extra.empty()) o << ',' << extra;
     if (limits_.enabled()) o << ',' << limits_.metrics_fields();
+    o << ",\"idempotency\":{\"completed\":" << idem_.completed() << ",\"in_flight\":" << idem_.in_flight()
+      << ",\"stored\":" << idem_.stored << ",\"replays\":" << idem_.replays << ",\"conflicts\":" << idem_.conflicts
+      << ",\"mismatches\":" << idem_.mismatches << ",\"too_large\":" << idem_.too_large << '}';
     o << ",\"upstreams\":[";
     for (std::size_t i = 0; i < ups_.size(); ++i) {
         const auto& u = ups_[i];

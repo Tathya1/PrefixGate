@@ -27,7 +27,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   - Connect failures are always retried on another upstream (the request never left the gateway).
   - Failures after the request was sent are retried only when the request carries an `Idempotency-Key`.
   - Bounded attempts, never the same upstream twice, never after a byte reached the client.
-- [ ] **4. Idempotency keys** (Stripe semantics, scoped per tenant)
+- [x] **4. Idempotency keys** (Stripe semantics, scoped per tenant)
   - First request with a key runs. A concurrent duplicate gets 409. A completed key replays the stored
     response with `Idempotent-Replayed: true`. The same key with a different body gets 422. Keys expire
     after a TTL; stored responses are capped in size.
@@ -60,3 +60,8 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   GET/HEAD/OPTIONS. Retries exclude tried upstreams by giving the policy a view where they are unavailable.
   Body is kept until the request ends. `X-PrefixGate-Attempts` header, `retries` metric. Mock gained
   `--fail-status` and `--drop`; harness gained `per_upstream_args`. Integration: 40.
+- 2026-12-13: step 4 done. Gateway checks `Idempotency-Key` before admission (replays are free), holds the
+  key while the request runs, captures the decoded response (`ChunkedDecoder`), stores it only if the body
+  was provably complete and status < 500, and releases the key on failure, cancellation or rejection.
+  Options `--idempotency-ttl-s/-max-keys/-max-body`. Unit: 70. Integration: 49 (9 new).
+  NEXT: step 5 (WAL + ledger). Idempotency completions and settlements are the records to persist.
