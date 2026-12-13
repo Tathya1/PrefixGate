@@ -10,7 +10,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
 
 - [x] **1. Tenants and admission control** (`src/limits.{hpp,cpp}`)
   - Tenant identified by `Authorization: Bearer <key>`. Unknown keys get the `default` tenant, or 401 if
-    `require_known_keys` is set.
+    `require_api_key` is set.
   - Config file `--tenants tenants.json` (format in `docs/tenants.example.json`)
   - Per tenant: request-rate token bucket (`rps`, `burst`), concurrency limit (`max_concurrent`),
     LLM-token budget per minute (`tokens_per_minute`)
@@ -31,7 +31,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   - First request with a key runs. A concurrent duplicate gets 409. A completed key replays the stored
     response with `Idempotent-Replayed: true`. The same key with a different body gets 422. Keys expire
     after a TTL; stored responses are capped in size.
-- [ ] **5. Write-ahead log and double-entry token ledger** (`src/wal.{hpp,cpp}`, `src/ledger.{hpp,cpp}`)
+- [x] **5. Write-ahead log and double-entry token ledger** (`src/wal.{hpp,cpp}`, `src/ledger.{hpp,cpp}`)
   - Append-only log: `[u32 len][u32 crc32c][u8 type][payload]`. Group commit: one `fdatasync` per event-loop
     batch, and responses that depend on durability are released only after it.
   - Ledger: every movement is a transaction whose postings sum to zero (tenant usage ↔ upstream
@@ -39,7 +39,7 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   - Recovery: replay on start, stop at the first bad CRC or torn tail, and truncate there.
     Idempotency results are persisted too, so a replay after a crash is never billed twice.
   - `GET /v1/usage` (tenant's own balance) and `ledger_imbalance` in `/metrics` (must be 0)
-- [ ] **6. Fault-injection tests**
+- [x] **6. Fault-injection tests**
   - `kill -9` the gateway under load, restart, and check: ledger balances to zero, no request billed twice,
     idempotent retries after the crash replay instead of re-running. Torn-tail and bit-flip WAL recovery.
 - [ ] **7. Docs**: DESIGN sections, README, results
@@ -64,4 +64,26 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   key while the request runs, captures the decoded response (`ChunkedDecoder`), stores it only if the body
   was provably complete and status < 500, and releases the key on failure, cancellation or rejection.
   Options `--idempotency-ttl-s/-max-keys/-max-body`. Unit: 70. Integration: 49 (9 new).
-  NEXT: step 5 (WAL + ledger). Idempotency completions and settlements are the records to persist.
+- 2026-12-13: `wal.{hpp,cpp}` and `ledger.{hpp,cpp}` added as standalone modules with unit tests. A CI run
+  then exposed a real race in step 4: a client could see the end of an idempotent response before the
+  gateway had stored the result, and retry into a 409. Fixed with `hold_tail` (the last byte of the
+  response is withheld until the result is recorded and the tenant settled).
+- 2026-12-13: steps 5 and 6 done.
+  - Each finished request is one `kCommit` record (ledger txn + idempotent result together, so a torn write
+    can never keep one without the other). Settlement posts `tenant:<name> -N / upstream:<name> +N`.
+  - Group commit: `commit_wal()` runs once per event-loop batch (one `fdatasync`), then releases the
+    responses whose last byte was waiting for it (`wal_wait`). A failed write or fsync stops the gateway
+    (fail-stop; a retried fsync can falsely report success).
+  - Recovery replays commits, snapshots and idempotency records; idempotency expiry is now wall-clock time.
+    A checksummed but undecodable record refuses startup instead of guessing about billing data.
+  - Compaction past `--wal-compact-bytes`: one snapshot txn plus live idempotency results, written with
+    `Wal::rewrite` (temp file, fsync, rename, dir fsync).
+  - `GET /v1/usage`, and `ledger` / `wal` sections in `/metrics`. Flags `--wal`, `--wal-no-fsync`,
+    `--wal-compact-bytes`, and `--debug-wal-delay-ms` (fault injection).
+  - `test_durability.py` (9 tests): SIGKILL under load with 12 concurrent clients, then every key is
+    retried; asserts byte-identical replay of everything delivered before the crash and exactly
+    `n_keys x per-request` tokens billed. Also torn tail, bit flip, compaction, foreign file.
+  - Both crash tests were checked against a negative control (gateway built without the durability wait):
+    the load test failed 4/5 runs and the restart test 5/5; the real build passed 15/15 full-suite runs and 20/20 stress
+    runs. Unit: 82. Integration: 58.
+  NEXT: step 7 (docs).

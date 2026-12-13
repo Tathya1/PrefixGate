@@ -104,4 +104,16 @@ void IdempotencyStore::expire(double now) {
     }
 }
 
+void IdempotencyStore::for_each_completed(
+    const std::function<void(std::string_view, std::string_view, uint64_t, double, const StoredResponse&)>& fn) const {
+    for (const auto& [expires_at, k] : order_) {
+        auto it = map_.find(k);
+        // `order_` may still name a key that was evicted and later reused; only the live entry counts.
+        if (it == map_.end() || !it->second.done || it->second.expires_at != expires_at) continue;
+        auto sep = k.find('\0');
+        std::string_view full(k);
+        fn(full.substr(0, sep), full.substr(sep + 1), it->second.fp, expires_at, it->second.resp);
+    }
+}
+
 }  // namespace pg

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -53,6 +54,9 @@ public:
     void restore(std::string_view scope, std::string_view key, uint64_t fp, StoredResponse resp, double expires_at,
                  double now);
     void expire(double now);
+    // Visits every completed, unexpired entry in expiry order (used to compact the write-ahead log).
+    void for_each_completed(const std::function<void(std::string_view scope, std::string_view key, uint64_t fp,
+                                                     double expires_at, const StoredResponse& resp)>& fn) const;
 
     std::size_t completed() const { return order_.size(); }
     std::size_t in_flight() const { return map_.size() - completed_live_; }

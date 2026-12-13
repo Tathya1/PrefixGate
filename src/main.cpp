@@ -29,6 +29,11 @@ void usage() {
                  "    --balance-rel F               ... and max > F * min (1.0001)\n"
                  "  --connect-timeout-ms N  --upstream-idle-timeout-ms N  --keepalive-timeout-ms N\n"
                  "  --tenants FILE                  per-tenant rate/concurrency/token limits (JSON)\n"
+                 "  --wal FILE                      write-ahead log: token ledger and idempotent results survive\n"
+                 "                                  restarts and crashes (group commit, one fdatasync per batch)\n"
+                 "  --wal-no-fsync                  write the log without fdatasync (benchmarks only)\n"
+                 "  --wal-compact-bytes N           compact the log past N bytes (64 MiB)\n"
+                 "  --debug-wal-delay-ms N          fault injection: stall N ms before each WAL write (tests)\n"
                  "  --idempotency-ttl-s N (86400)  --idempotency-max-keys N (100000)  --idempotency-max-body N (1 MiB)\n"
                  "  --max-attempts N                tries per request on different upstreams (2); after the\n"
                  "                                  request was sent, only with Idempotency-Key or GET/HEAD\n"
@@ -73,6 +78,14 @@ int main(int argc, char** argv) {
                 static_cast<uint32_t>(std::strtoul(need("--balance-abs").c_str(), nullptr, 10));
         } else if (a == "--balance-rel") {
             cfg.policy.cache.balance_rel_threshold = std::strtod(need("--balance-rel").c_str(), nullptr);
+        } else if (a == "--wal") {
+            cfg.wal_path = need("--wal");
+        } else if (a == "--debug-wal-delay-ms") {
+            cfg.debug_wal_delay_ms = std::atoi(need("--debug-wal-delay-ms").c_str());
+        } else if (a == "--wal-no-fsync") {
+            cfg.wal_fsync = false;
+        } else if (a == "--wal-compact-bytes") {
+            cfg.wal_compact_bytes = std::strtoull(need("--wal-compact-bytes").c_str(), nullptr, 10);
         } else if (a == "--idempotency-ttl-s") {
             cfg.idempotency.ttl_s = std::atof(need("--idempotency-ttl-s").c_str());
         } else if (a == "--idempotency-max-keys") {

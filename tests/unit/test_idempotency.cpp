@@ -1,4 +1,5 @@
 #include <string>
+#include <vector>
 
 #include "check.hpp"
 #include "idempotency.hpp"
@@ -101,4 +102,28 @@ TEST(restore_rebuilds_completed_entries) {
     auto l = st.begin("t", "k", 7, 10);
     CHECK(l.outcome == Outcome::kReplay && l.response->status == 201);
     CHECK(st.begin("t", "k", 7, 100).outcome == Outcome::kNew);  // restored expiry is honoured
+}
+
+TEST(for_each_completed_lists_live_results_in_expiry_order) {
+    IdempotencyStore st(IdempotencyStore::Options{10, 100, 1 << 20});
+    st.begin("a", "k1", 1, 0);
+    st.complete("a", "k1", StoredResponse{200, "application/json", "one"}, 0);
+    st.begin("b", "k2", 2, 1);
+    st.complete("b", "k2", StoredResponse{201, "text/plain", "two"}, 1);
+    st.begin("a", "running", 3, 2);  // in flight: not a result yet
+    std::vector<std::string> seen;
+    st.for_each_completed([&](std::string_view scope, std::string_view key, uint64_t fp, double exp,
+                              const StoredResponse& r) {
+        seen.push_back(std::string(scope) + "/" + std::string(key) + "/" + std::to_string(fp) + "/" +
+                       std::to_string(static_cast<int>(exp)) + "/" + r.body);
+    });
+    CHECK_EQ(seen.size(), 2u);
+    if (seen.size() == 2) {
+        CHECK_EQ(seen[0], std::string("a/k1/1/10/one"));
+        CHECK_EQ(seen[1], std::string("b/k2/2/11/two"));
+    }
+    st.expire(10.5);  // k1 expired
+    std::size_t n = 0;
+    st.for_each_completed([&](std::string_view, std::string_view, uint64_t, double, const StoredResponse&) { ++n; });
+    CHECK_EQ(n, 1u);
 }

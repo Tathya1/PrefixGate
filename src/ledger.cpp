@@ -89,4 +89,28 @@ std::optional<IdempotencyRecord> decode_idempotency(std::string_view payload) {
     return r;
 }
 
+std::string encode_commit(const CommitRecord& c) {
+    Encoder e;
+    e.u8(static_cast<uint8_t>((c.txn ? 1 : 0) | (c.idempotency ? 2 : 0)));
+    if (c.txn) e.str(encode_txn(*c.txn));
+    if (c.idempotency) e.str(encode_idempotency(*c.idempotency));
+    return std::move(e.data());
+}
+
+std::optional<CommitRecord> decode_commit(std::string_view payload) {
+    Decoder d(payload);
+    uint8_t flags = 0;
+    if (!d.u8(flags) || (flags & ~3u) != 0) return std::nullopt;
+    CommitRecord c;
+    std::string part;
+    if (flags & 1) {
+        if (!d.str(part) || !(c.txn = decode_txn(part))) return std::nullopt;
+    }
+    if (flags & 2) {
+        if (!d.str(part) || !(c.idempotency = decode_idempotency(part))) return std::nullopt;
+    }
+    if (!d.done()) return std::nullopt;
+    return c;
+}
+
 }  // namespace pg

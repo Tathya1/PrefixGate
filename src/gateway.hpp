@@ -19,11 +19,13 @@
 #include "health.hpp"
 #include "http.hpp"
 #include "idempotency.hpp"
+#include "ledger.hpp"
 #include "limits.hpp"
 #include "net.hpp"
 #include "prompt.hpp"
 #include "router.hpp"
 #include "usage.hpp"
+#include "wal.hpp"
 
 namespace pg {
 
@@ -42,6 +44,10 @@ struct Config {
     int max_attempts = 2;                    // per request, across different upstreams
     IdempotencyStore::Options idempotency;
     bool inject_stream_usage = true;         // ask upstreams for a usage chunk when metering streams
+    std::string wal_path;                    // write-ahead log for the ledger and idempotent results; empty = off
+    bool wal_fsync = true;                   // false: write but skip fdatasync (benchmarks only; not crash-safe)
+    uint64_t wal_compact_bytes = 64ull << 20;  // compact the log once it grows past this
+    int debug_wal_delay_ms = 0;              // fault injection: stall before each WAL write (tests only)
     bool access_log = true;
 };
 
@@ -129,8 +135,10 @@ private:
         bool body_complete = false;  // the upstream body ended where its framing said it would
         // While set, the final byte of the response is withheld from the client. A client that has the
         // whole response may immediately retry or rely on it, so anything that must happen "before the
-        // client knows" (recording an idempotent result, later making it durable) happens first.
+        // client knows" (recording the idempotent result and the charge, and making them durable) happens
+        // first.
         bool hold_tail = false;
+        bool wal_wait = false;  // the tail is held until this request's WAL record is synced
 
         std::string to_upstream;
         std::size_t to_upstream_off = 0;
@@ -181,10 +189,25 @@ private:
                        std::vector<http::Header> extra = {});
     bool admit(Session* s);   // false if a rejection response was sent
     bool begin_idempotency(Session* s, std::string_view key);  // false if it already answered the client
-    void finish_idempotency(Session* s, bool upstream_complete);
+    // Ends the request's bookkeeping exactly once: stores the idempotent result (or frees the key),
+    // charges the tenant in the limits and the ledger, and appends both to the WAL as one record. Returns
+    // true if a record was appended, i.e. the client must not see the response end until it is synced.
+    bool conclude(Session* s, bool upstream_complete);
+    void finish_idempotency(Session* s, bool upstream_complete, CommitRecord& rec);
+    void settle(Session* s, CommitRecord& rec);
     void respond_raw(Session* s, int code, std::string response);
-    void settle(Session* s);  // charge the tenant for an admitted request (idempotent)
-    double now_s() const;
+    double now_s() const;   // monotonic, for timeouts and rate limits
+    double wall_now() const;  // Unix time, for anything persisted (idempotency expiry, ledger timestamps)
+
+    // write-ahead log
+    bool open_wal(std::string& err);
+    void replay_record(uint8_t type, std::string_view payload, double wall, std::string& bad);
+    void apply_idempotency_record(const IdempotencyRecord& r, double wall);
+    // Group commit: one fdatasync for everything appended during this event-loop batch, then releases the
+    // responses that were waiting for it. Returns false if the log can no longer be written.
+    bool commit_wal();
+    void compact_wal();
+    std::string usage_json(const Session* s, int& code);
     // Upstream attempt failed before the response started. `sent`: the upstream may have received the
     // request. Retries on another upstream when that is safe; otherwise answers the client with `code`.
     void fail_upstream(Session* s, int code, const std::string& why, bool sent, bool record_health = true);
@@ -222,6 +245,12 @@ private:
     std::vector<double> next_probe_at_;
     Limits limits_;
     IdempotencyStore idem_;
+    Ledger ledger_;
+    Wal wal_;
+    WalReplayResult wal_replay_;
+    std::vector<uint64_t> wal_waiters_;  // session ids whose response tail waits for the next sync
+    uint64_t wal_live_bytes_ = 0;        // log size right after the last open/compaction
+    uint64_t wal_compactions_ = 0;
     Clock::time_point epoch_ = Clock::now();
 
     std::unordered_map<uint64_t, std::unique_ptr<Session>> sessions_;

@@ -123,6 +123,7 @@ bool Gateway::init(std::string& err) {
         probes_.emplace_back();
         next_probe_at_.push_back(0.0);  // first probe right away
     }
+    if (!cfg_.wal_path.empty() && !open_wal(err)) return false;
 
     epfd_ = ::epoll_create1(EPOLL_CLOEXEC);
     if (epfd_ < 0) {
@@ -173,19 +174,23 @@ int Gateway::run() {
                     break;
             }
         }
-        // Safe: no event of this batch is processed after this point.
-        handle_graveyard_.clear();
-        graveyard_.clear();
         auto now = Clock::now();
         if (ms_between(last_sweep, now) >= 100) {
             sweep_timeouts();
             schedule_probes();
-            handle_graveyard_.clear();
-            graveyard_.clear();
             last_sweep = now;
         }
+        if (!commit_wal()) return 1;
+        // Safe: no event of this batch is processed after this point.
+        handle_graveyard_.clear();
+        graveyard_.clear();
     }
     std::fprintf(stderr, "prefixgate shutting down (%zu open sessions)\n", sessions_.size());
+    std::string err;
+    if (wal_.has_pending() && !wal_.sync(err)) {
+        std::fprintf(stderr, "prefixgate: final WAL sync failed: %s\n", err.c_str());
+        return 1;
+    }
     return 0;
 }
 
@@ -275,6 +280,12 @@ void Gateway::handle_request(Session* s) {
         respond_local(s, 200, path == "/healthz" ? std::string("{\"status\":\"ok\"}") : metrics_json(), true);
         return;
     }
+    if (s->req.method == "GET" && path == "/v1/usage") {
+        int code = 200;
+        std::string body = usage_json(s, code);
+        respond_local(s, code, body, true);
+        return;
+    }
     if (s->req.method == "POST") s->info = analyze_request(path, s->req.body);
     if (s->req.method == "POST") {
         if (auto key = s->req.header("idempotency-key")) {
@@ -282,7 +293,7 @@ void Gateway::handle_request(Session* s) {
         }
     }
     if (!admit(s)) {
-        finish_idempotency(s, false);  // the request never ran: free the key
+        conclude(s, false);  // the request never ran: free the key
         return;
     }
     dispatch(s);
@@ -297,7 +308,7 @@ bool Gateway::begin_idempotency(Session* s, std::string_view key) {
     std::string scope = t ? t->cfg.name : std::string{};
     // Fingerprint the request as the client sent it (before any gateway rewrite of the body).
     uint64_t fp = IdempotencyStore::fingerprint(s->req.method, s->req.target, s->req.body);
-    auto l = idem_.begin(scope, key, fp, now_s());
+    auto l = idem_.begin(scope, key, fp, wall_now());
     switch (l.outcome) {
         case IdempotencyStore::Outcome::kNew:
             s->idem_active = true;
@@ -332,21 +343,49 @@ bool Gateway::begin_idempotency(Session* s, std::string_view key) {
     return false;
 }
 
-void Gateway::finish_idempotency(Session* s, bool upstream_complete) {
+bool Gateway::conclude(Session* s, bool upstream_complete) {
+    CommitRecord rec;
+    finish_idempotency(s, upstream_complete, rec);
+    settle(s, rec);
+    if (rec.empty() || !wal_.enabled()) return false;
+    wal_.append(static_cast<uint8_t>(RecordType::kCommit), encode_commit(rec));
+    return true;
+}
+
+void Gateway::finish_idempotency(Session* s, bool upstream_complete, CommitRecord& rec) {
     if (!s->idem_active) return;
     s->idem_active = false;
     const bool complete = upstream_complete && s->up_head_done && s->up_eof && s->body_complete &&
                           s->status_sent < 500 && s->capture_ok;
-    if (complete) {
-        idem_.complete(s->idem_scope, s->idem_key, StoredResponse{s->status_sent, s->capture_ctype, std::move(s->capture)},
-                       now_s());
-    } else {
+    if (!complete) {
         idem_.abort(s->idem_scope, s->idem_key);  // nothing reusable happened: the client may retry the key
+        return;
+    }
+    const double wall = wall_now();
+    if (wal_.enabled()) {
+        IdempotencyRecord r;
+        r.scope = s->idem_scope;
+        r.key = s->idem_key;
+        r.fingerprint = s->idem_fp;
+        r.expires_at = wall + idem_.ttl();  // the same expiry the store computes below
+        r.status = s->status_sent;
+        r.content_type = s->capture_ctype;
+        r.body = s->capture;
+        if (idem_.complete(s->idem_scope, s->idem_key, StoredResponse{r.status, r.content_type, std::move(s->capture)},
+                           wall))
+            rec.idempotency = std::move(r);
+    } else {
+        idem_.complete(s->idem_scope, s->idem_key, StoredResponse{s->status_sent, s->capture_ctype, std::move(s->capture)},
+                       wall);
     }
 }
 
 double Gateway::now_s() const {
     return std::chrono::duration<double>(Clock::now() - epoch_).count();
+}
+
+double Gateway::wall_now() const {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
 bool Gateway::admit(Session* s) {
@@ -383,7 +422,7 @@ bool Gateway::admit(Session* s) {
     return true;
 }
 
-void Gateway::settle(Session* s) {
+void Gateway::settle(Session* s, CommitRecord& rec) {
     if (!s->admitted) return;
     s->admitted = false;
     uint64_t charge = 0;
@@ -398,6 +437,20 @@ void Gateway::settle(Session* s) {
         estimated = true;
     }
     limits_.settle(s->tenant, s->reserved_tokens, charge, estimated, now_s());
+    if (charge == 0 || !s->tenant) return;
+    // Double entry: the tenant consumed `charge` tokens that this upstream produced.
+    Txn t;
+    t.id = ledger_.take_id();
+    t.wall_time = wall_now();
+    t.reference = s->request_id;
+    t.estimated = estimated;
+    const auto amount = static_cast<int64_t>(charge);
+    t.postings.push_back({"tenant:" + s->tenant->cfg.name, -amount});
+    t.postings.push_back({"upstream:" + (s->upstream_idx >= 0 ? ups_[static_cast<std::size_t>(s->upstream_idx)].name
+                                                              : std::string("local")),
+                          amount});
+    ledger_.apply(t);
+    if (wal_.enabled()) rec.txn = std::move(t);
 }
 
 void Gateway::respond_local(Session* s, int code, const std::string& json, bool allow_keep_alive,
@@ -455,8 +508,7 @@ void Gateway::flush_client(Session* s) {
 }
 
 void Gateway::finish_request(Session* s) {
-    finish_idempotency(s, false);  // no-ops if already done at upstream EOF
-    settle(s);
+    conclude(s, false);  // no-op if already done at upstream EOF
     log_request(s);
     close_upstream(s);
     ++s->requests_served;
@@ -749,10 +801,14 @@ void Gateway::on_upstream_eof(Session* s) {
     }
     if (!s->body_complete) s->keep_alive = false;
     // The response is complete upstream: record the idempotent result and charge the tenant now, before
-    // the client receives the last byte (and can retry or move on).
-    finish_idempotency(s, /*upstream_complete=*/true);
-    settle(s);
-    s->hold_tail = false;
+    // the client receives the last byte (and can retry or move on). With a WAL, the last byte also waits
+    // for the record to be on disk (released by commit_wal at the end of this event-loop batch).
+    if (conclude(s, /*upstream_complete=*/true)) {
+        s->wal_wait = true;
+        wal_waiters_.push_back(s->id);
+    } else {
+        s->hold_tail = false;
+    }
     flush_client(s);  // finishes the request once everything is delivered
 }
 
@@ -800,8 +856,10 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
         s.capture_chunked = s.framing == Framing::kChunked;
         s.capture_ctype = ctype;
         s.capture.clear();
-        s.hold_tail = true;  // the result must be recorded before the client can see the response end
     }
+    // The result and the charge must be recorded (and, with a WAL, durable) before the client can see the
+    // response end.
+    if (s.idem_active || (wal_.enabled() && s.admitted)) s.hold_tail = true;
 
     std::string out;
     out.reserve(320);
@@ -928,8 +986,7 @@ void Gateway::close_upstream(Session* s) {
 void Gateway::close_session(Session* s) {
     if (s->dead) return;
     s->dead = true;
-    finish_idempotency(s, false);
-    settle(s);
+    conclude(s, false);
     if (s->have_request && !s->req.method.empty()) log_request(s);
     if (s->cfd >= 0) {
         ::epoll_ctl(epfd_, EPOLL_CTL_DEL, s->cfd, nullptr);
@@ -982,7 +1039,7 @@ void Gateway::schedule_probes() {
         if (!probes_[i] && cfg_.health.interval_s > 0 && now >= next_probe_at_[i]) start_probe(i);
         update_availability(i, "ejection expired");  // passive ejections end on their own
     }
-    idem_.expire(now);
+    idem_.expire(wall_now());
 }
 
 void Gateway::start_probe(std::size_t i) {
@@ -1080,6 +1137,145 @@ void Gateway::finish_probe(std::size_t i, bool ok, const char* why) {
     update_availability(i, why);
 }
 
+// ---------------------------------------------------------------- write-ahead log and ledger
+
+bool Gateway::open_wal(std::string& err) {
+    const double wall = wall_now();
+    std::string bad;
+    auto on_record = [this, wall, &bad](uint8_t type, std::string_view payload) {
+        if (bad.empty()) replay_record(type, payload, wall, bad);
+    };
+    if (!wal_.open(cfg_.wal_path, cfg_.wal_fsync, on_record, wal_replay_, err)) return false;
+    if (!bad.empty()) {
+        // The record's checksum was fine, so this is not a torn write: refuse to guess about billing data.
+        err = cfg_.wal_path + ": " + bad;
+        return false;
+    }
+    wal_live_bytes_ = wal_.size_bytes();
+    std::fprintf(stderr,
+                 "prefixgate: WAL %s: replayed %llu records (%llu ledger txns, %zu idempotent results live)",
+                 cfg_.wal_path.c_str(), static_cast<unsigned long long>(wal_replay_.records),
+                 static_cast<unsigned long long>(ledger_.txns()), idem_.completed());
+    if (wal_replay_.truncated_bytes > 0)
+        std::fprintf(stderr, "; dropped %llu bytes after the last good record (%s)",
+                     static_cast<unsigned long long>(wal_replay_.truncated_bytes), wal_replay_.stop_reason.c_str());
+    std::fprintf(stderr, "\n");
+    if (ledger_.total() != 0)
+        std::fprintf(stderr, "prefixgate: WARNING: ledger does not balance after replay (total %lld)\n",
+                     static_cast<long long>(ledger_.total()));
+    return true;
+}
+
+void Gateway::replay_record(uint8_t type, std::string_view payload, double wall, std::string& bad) {
+    switch (static_cast<RecordType>(type)) {
+        case RecordType::kLedgerTxn: {
+            auto t = decode_txn(payload);
+            if (!t) {
+                bad = "undecodable ledger record";
+                return;
+            }
+            ledger_.apply(*t);
+            return;
+        }
+        case RecordType::kIdempotencyResult: {
+            auto r = decode_idempotency(payload);
+            if (!r) {
+                bad = "undecodable idempotency record";
+                return;
+            }
+            apply_idempotency_record(*r, wall);
+            return;
+        }
+        case RecordType::kCommit: {
+            auto c = decode_commit(payload);
+            if (!c) {
+                bad = "undecodable commit record";
+                return;
+            }
+            if (c->txn) ledger_.apply(*c->txn);
+            if (c->idempotency) apply_idempotency_record(*c->idempotency, wall);
+            return;
+        }
+    }
+    bad = "unknown record type " + std::to_string(type);
+}
+
+void Gateway::apply_idempotency_record(const IdempotencyRecord& r, double wall) {
+    idem_.restore(r.scope, r.key, r.fingerprint, StoredResponse{r.status, r.content_type, r.body}, r.expires_at, wall);
+}
+
+bool Gateway::commit_wal() {
+    while (wal_.has_pending()) {
+        // Tests widen the window between "appended" and "on disk" so a SIGKILL reliably lands inside it.
+        if (cfg_.debug_wal_delay_ms > 0) ::usleep(static_cast<useconds_t>(cfg_.debug_wal_delay_ms) * 1000);
+        std::string err;
+        if (!wal_.sync(err)) {
+            // Fail-stop: once a write or fdatasync has failed, the kernel may have dropped the data, and
+            // retrying can report success for pages that never reached the disk. Responses still waiting
+            // for this sync are never released, so no client is told something we cannot back up.
+            std::fprintf(stderr, "prefixgate: FATAL: write-ahead log sync failed: %s\n", err.c_str());
+            return false;
+        }
+        // Releasing a response can finish its request and start a pipelined one that appends again, so
+        // loop until nothing is pending.
+        std::vector<uint64_t> ready;
+        ready.swap(wal_waiters_);
+        for (uint64_t id : ready) {
+            auto it = sessions_.find(id);
+            if (it == sessions_.end()) continue;
+            Session* s = it->second.get();
+            if (s->dead || !s->wal_wait) continue;
+            s->wal_wait = false;
+            s->hold_tail = false;
+            flush_client(s);
+        }
+    }
+    if (wal_.enabled() && wal_.size_bytes() > cfg_.wal_compact_bytes && wal_.size_bytes() > 2 * wal_live_bytes_)
+        compact_wal();
+    return true;
+}
+
+void Gateway::compact_wal() {
+    // The new log holds the current state only: one balanced snapshot transaction carrying every non-zero
+    // balance, plus the idempotent results that have not expired. Nothing is pending here (commit_wal has
+    // just synced), and keys still in flight are not in the log at all.
+    const double wall = wall_now();
+    std::string records;
+    Txn snap = ledger_.snapshot(wall);
+    if (!snap.postings.empty()) records += Wal::frame(static_cast<uint8_t>(RecordType::kLedgerTxn), encode_txn(snap));
+    idem_.for_each_completed(
+        [&records](std::string_view scope, std::string_view key, uint64_t fp, double expires_at, const StoredResponse& r) {
+            IdempotencyRecord rec{std::string(scope), std::string(key), fp, expires_at, r.status, r.content_type, r.body};
+            records += Wal::frame(static_cast<uint8_t>(RecordType::kIdempotencyResult), encode_idempotency(rec));
+        });
+    const uint64_t before = wal_.size_bytes();
+    std::string err;
+    if (!wal_.rewrite(records, err)) {
+        // The old log is untouched (the rename is the commit point); keep appending to it.
+        std::fprintf(stderr, "prefixgate: WAL compaction failed (continuing on the old log): %s\n", err.c_str());
+        wal_live_bytes_ = wal_.size_bytes();
+        return;
+    }
+    ++wal_compactions_;
+    wal_live_bytes_ = wal_.size_bytes();
+    std::fprintf(stderr, "prefixgate: WAL compacted %llu -> %llu bytes\n", static_cast<unsigned long long>(before),
+                 static_cast<unsigned long long>(wal_live_bytes_));
+}
+
+std::string Gateway::usage_json(const Session* s, int& code) {
+    // The calling tenant's consumption, from the ledger (so it survives restarts when a WAL is configured).
+    Tenant* t = limits_.resolve(s->req.header("authorization"));
+    if (!t) {
+        code = 401;
+        return error_json("invalid_api_key", "unknown or missing API key");
+    }
+    std::ostringstream o;
+    o << "{\"object\":\"usage\",\"tenant\":\"" << json_escape(t->cfg.name)
+      << "\",\"tokens_charged\":" << -ledger_.balance("tenant:" + t->cfg.name)
+      << ",\"durable\":" << (wal_.enabled() ? "true" : "false") << '}';
+    return o.str();
+}
+
 std::string Gateway::metrics_json() const {
     std::ostringstream o;
     o << "{\"requests_total\":" << requests_total_ << ",\"responses_local\":" << responses_local_
@@ -1093,6 +1289,19 @@ std::string Gateway::metrics_json() const {
     o << ",\"idempotency\":{\"completed\":" << idem_.completed() << ",\"in_flight\":" << idem_.in_flight()
       << ",\"stored\":" << idem_.stored << ",\"replays\":" << idem_.replays << ",\"conflicts\":" << idem_.conflicts
       << ",\"mismatches\":" << idem_.mismatches << ",\"too_large\":" << idem_.too_large << '}';
+    o << ",\"ledger\":{\"txns\":" << ledger_.txns() << ",\"imbalance\":" << ledger_.total()
+      << ",\"rejected\":" << ledger_.rejected() << ",\"balances\":{";
+    bool first = true;
+    for (const auto& [account, bal] : ledger_.balances()) {
+        if (!first) o << ',';
+        first = false;
+        o << '"' << json_escape(account) << "\":" << bal;
+    }
+    o << "}}";
+    o << ",\"wal\":{\"enabled\":" << (wal_.enabled() ? "true" : "false") << ",\"bytes\":" << wal_.size_bytes()
+      << ",\"appends\":" << wal_.appends() << ",\"syncs\":" << wal_.syncs() << ",\"compactions\":" << wal_compactions_
+      << ",\"replayed_records\":" << wal_replay_.records << ",\"truncated_bytes\":" << wal_replay_.truncated_bytes
+      << '}';
     o << ",\"upstreams\":[";
     for (std::size_t i = 0; i < ups_.size(); ++i) {
         const auto& u = ups_[i];

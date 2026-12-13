@@ -219,3 +219,23 @@ TEST(record_codecs_round_trip_and_reject_garbage) {
     CHECK(r2 && r2->key == "key" && r2->status == 201 && r2->body == r.body && r2->expires_at == 99.5);
     CHECK(!decode_idempotency("garbage"));
 }
+
+TEST(commit_record_keeps_charge_and_result_together) {
+    CommitRecord both;
+    both.txn = Txn{3, 1.0, "pg-2-0", false, {{"tenant:a", -7}, {"upstream:u", 7}}};
+    both.idempotency = IdempotencyRecord{"a", "k", 1, 2.0, 200, "application/json", "{}"};
+    auto d = decode_commit(encode_commit(both));
+    CHECK(d && d->txn && d->idempotency && d->txn->postings[0].amount == -7 && d->idempotency->key == "k");
+
+    CommitRecord charge_only;
+    charge_only.txn = both.txn;
+    auto c = decode_commit(encode_commit(charge_only));
+    CHECK(c && c->txn && !c->idempotency);
+    CHECK(CommitRecord{}.empty());
+
+    std::string enc = encode_commit(both);
+    CHECK(!decode_commit(enc.substr(0, enc.size() - 1)));  // truncated
+    CHECK(!decode_commit(enc + "x"));                       // trailing bytes
+    enc[0] = 4;                                              // unknown flag
+    CHECK(!decode_commit(enc));
+}

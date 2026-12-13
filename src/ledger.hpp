@@ -57,7 +57,11 @@ private:
 
 // ---- write-ahead log record types and codecs ----
 
-enum class RecordType : uint8_t { kLedgerTxn = 1, kIdempotencyResult = 2 };
+// kLedgerTxn and kIdempotencyResult hold one item each (compaction writes these). The gateway logs each
+// finished request as one kCommit record holding its charge and its idempotent result together, so a
+// torn write can never keep one without the other (a stored result without its charge would let a retry
+// replay it unbilled; a charge without its result would bill the retry a second time).
+enum class RecordType : uint8_t { kLedgerTxn = 1, kIdempotencyResult = 2, kCommit = 3 };
 
 std::string encode_txn(const Txn& t);
 std::optional<Txn> decode_txn(std::string_view payload);
@@ -71,5 +75,13 @@ struct IdempotencyRecord {
 };
 std::string encode_idempotency(const IdempotencyRecord& r);
 std::optional<IdempotencyRecord> decode_idempotency(std::string_view payload);
+
+struct CommitRecord {
+    std::optional<Txn> txn;
+    std::optional<IdempotencyRecord> idempotency;
+    bool empty() const { return !txn && !idempotency; }
+};
+std::string encode_commit(const CommitRecord& c);
+std::optional<CommitRecord> decode_commit(std::string_view payload);
 
 }  // namespace pg

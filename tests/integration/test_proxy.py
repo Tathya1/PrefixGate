@@ -58,8 +58,27 @@ class Cluster:
         for p in self.up_ports + self.dead_ports:
             args += ["--upstream", f"127.0.0.1:{p}"]
         args += list(gw_args)
+        self.gw_cmd = args
         self.gw = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait_port(self.port)
+
+    def stop_gateway(self, kill=False):
+        """SIGTERM (or SIGKILL, to simulate a crash) the gateway; returns its exit code."""
+        if kill:
+            self.gw.kill()
+        else:
+            self.gw.terminate()
+        return self.gw.wait(timeout=10)
+
+    def start_gateway(self):
+        """Starts the gateway again on the same port with the same arguments."""
+        self.gw = subprocess.Popen(self.gw_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_port(self.port)
+
+    def restart_gateway(self, kill=False):
+        rc = self.stop_gateway(kill)
+        self.start_gateway()
+        return rc
 
     def conn(self, timeout=10):
         return http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
