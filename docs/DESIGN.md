@@ -293,7 +293,9 @@ without the durability wait, and both failed (4/5 and 5/5 runs), so they detect 
 - `cache_aware`'s imbalance thresholds must match replica capacity. SGLang's defaults (`balance_abs 32`)
   suit GPU servers that batch dozens of requests; on 4-slot CPU replicas they let affinity overload one
   replica, and cache-aware routing lost to plain load balancing until `--balance-abs` was set to the slot
-  count (README, real llama.cpp benchmark). Deriving the threshold from each replica's reported slot count
+  count (README, real llama.cpp benchmark on CPU). On the GPU benchmark (4 replicas × 8 slots on one
+  RTX 2080 Ti) the opposite held: the defaults never triggered the imbalance rule and slightly beat
+  `--balance-abs 8`. The right value depends on the setup. Deriving the threshold from each replica's reported slot count
   (llama.cpp `/slots`, vLLM metrics) would remove the knob.
 - Upstream connections are not pooled (connect per request). On a LAN this costs a TCP handshake (~0.1 ms
   locally), small next to model latency, but it is the next step for the overhead benchmark (M4).

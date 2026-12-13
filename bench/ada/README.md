@@ -33,3 +33,8 @@ What these scripts rely on. All of it was checked on the cluster on 2026-12-13. 
   `std::optional` in `gateway.cpp`, and `-Werror` stopped the build. CI only runs GCC 13; fixed in `57ea4dd`.
   The llama.cpp build could not download its prebuilt web-UI assets (HTTP error). The benchmark does not
   use the web UI.
+- 2026-12-13, benchmark job 128816 (gnode060, RTX 2080 Ti, driver 570.211.01): smoke test passed. All 4
+  replicas loaded on the GPU used 8.3 of 11 GB, and the model answered coherently. Then 5 policies x 3
+  runs, 576 requests each, 0 errors. 18 min 10 s elapsed (about 0.3 GPU-hours). Results are in
+  `results/m4_llamacpp_gpu.*`. llama-server's default log level does not print the offloaded-layer
+  count, so GPU offload is evidenced by `-ngl 99` and the memory use, not by a log line.

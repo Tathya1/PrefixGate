@@ -1,0 +1,17 @@
+date: 2026-12-13T13:19:57+05:30
+slurm job: 128816  node: gnode060  PRETTY_NAME="Ubuntu 22.04.5 LTS"
+cpus: 16  mem: 48000 MB
+gpu: NVIDIA GeForce RTX 2080 Ti, 11264 MiB, 570.211.01  (CUDA_VISIBLE_DEVICES=0)
+cuda module: u22/cmake/3.31.7 u22/cuda/12.6
+prefixgate: 91f8981e7fa9a9875aa0985d8b8b9edeccd0271e (ctest passed for code revision 57ea4ddf00eec1fc3504ceb00dd48da6d1524400)
+llama.cpp: 6790357d4f99d81e3ead72b4e7f64e33467d6066 (b13235)
+llama-server --version: version: 1.1.1-dev (build 50, commit 6790357) built with GNU 11.4.0 for Linux x86_64 
+model: Qwen/Qwen2.5-1.5B-Instruct-GGUF@91cad51170dc346986eccefdc2dd33a9da36ead9/qwen2.5-1.5b-instruct-q4_k_m.gguf sha256=6a1a2eb6d15622bf3c96857206351ba97e1af16c30d7a74ee38970e434e9407e
+upstream cmd: /home2/tathya.vaghasia/llama.cpp/build-cuda/bin/llama-server -m /scratch/tathya.vaghasia/prefixgate-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --port {port} -ngl 99 -c 32768 -np 8
+python3: /home2/tathya.vaghasia/miniconda3/bin/python3 Python 3.13.2
+
+--- smoke test (all 4 replicas loaded at once) ---
+GPU memory used with 4 replicas loaded: 8331 MiB, 11264 MiB
+replica1: 0.02.794.168 I srv    load_model: initializing, n_slots = 8, n_ctx_slot = 4096, kv_unified = 'false'
+sample completion (replica 1, temperature 0):
+  A KV cache in a transformer refers to a type of memory structure used to store key-value pairs, which helps in accelerating the processing of queries.

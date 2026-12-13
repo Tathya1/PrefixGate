@@ -83,7 +83,7 @@ cp "$smoke_dir/replica1.log" "$PG_SRC/results/${NAME}_replica1_smoke.log"
 
 # --- Benchmark ------------------------------------------------------------------------------------
 GPU_NAME=$(nvidia-smi --query-gpu=name --format=csv,noheader)
-NOTE="Real llama.cpp server ($LLAMA_REF, commit $(git -C "$LLAMA_SRC" rev-parse --short=7 HEAD), built from source with CUDA $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p') for sm_$PG_CUDA_ARCH) on the IIIT Hyderabad Ada cluster: all $REPLICAS replicas share ONE $GPU_NAME (11 GB), so they contend for the same GPU and are not independent machines. Model: $MODEL_FILE ($MODEL_REPO, trained weights, Q4_K_M quantisation), all layers offloaded (-ngl 99). The gateway, replicas and load generator ran on the same node (${SLURM_CPUS_PER_TASK:-?} CPU cores allocated). cache_aware@balance-abs=$SLOTS: threshold set to the replica slot count (-np $SLOTS), chosen from -np, not swept."
+NOTE="Real llama.cpp server ($LLAMA_REF, commit $(git -C "$LLAMA_SRC" rev-parse --short=7 HEAD), built from source with CUDA $(nvcc --version | sed -n 's/.*release \([0-9.]*\).*/\1/p') for sm_$PG_CUDA_ARCH) on the IIIT Hyderabad Ada cluster: all $REPLICAS replicas share ONE $GPU_NAME (11 GB), so they contend for the same GPU and are not independent machines. Model: $MODEL_FILE ($MODEL_REPO, trained weights, Q4_K_M quantisation), run with -ngl 99 (offload all layers). The gateway, replicas and load generator ran on the same node (${SLURM_CPUS_PER_TASK:-?} CPU cores allocated). cache_aware@balance-abs=$SLOTS: threshold set to the replica slot count (-np $SLOTS), chosen from -np, not swept."
 
 cd "$PG_SRC"
 python3 tools/bench_compare.py --name "$NAME" --gateway "$PG_BUILD/prefixgate" \

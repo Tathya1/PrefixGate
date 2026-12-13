@@ -1,0 +1,378 @@
+{
+ "config": {
+  "policies": [
+   "round_robin",
+   "least_inflight",
+   "p2c",
+   "cache_aware",
+   "cache_aware@balance-abs=8"
+  ],
+  "repeats": 3,
+  "replicas": 4,
+  "users": 32,
+  "conversations": 3,
+  "turns": 6,
+  "apps": 4,
+  "think_s": 0.3,
+  "ttft_ms": 10,
+  "prefill_us_per_char": 62.5,
+  "tpot_ms": 30,
+  "block_chars": 64,
+  "cache_blocks": 1000,
+  "upstream_cmd": "/home2/tathya.vaghasia/llama.cpp/build-cuda/bin/llama-server -m /scratch/tathya.vaghasia/prefixgate-models/qwen2.5-1.5b-instruct-q4_k_m.gguf --port {port} -ngl 99 -c 32768 -np 8",
+  "model": "qwen",
+  "startup_timeout": 240.0,
+  "note": "Real llama.cpp server (b13235, commit 6790357, built from source with CUDA 12.6 for sm_75) on the IIIT Hyderabad Ada cluster: all 4 replicas share ONE NVIDIA GeForce RTX 2080 Ti (11 GB), so they contend for the same GPU and are not independent machines. Model: qwen2.5-1.5b-instruct-q4_k_m.gguf (Qwen/Qwen2.5-1.5B-Instruct-GGUF, trained weights, Q4_K_M quantisation), run with -ngl 99 (offload all layers; llama-server at default verbosity does not log the offloaded-layer count, and 4 replicas used 8.3 of 11 GB of GPU memory, see m4_llamacpp_gpu_env.txt). The gateway, replicas and load generator ran on the same node (16 CPU cores allocated). cache_aware@balance-abs=8: threshold set to the replica slot count (-np 8), chosen from -np, not swept."
+ },
+ "results": {
+  "round_robin": [
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 29.92,
+    "req_per_s": 19.25,
+    "ttft_ms": {
+     "p50": 300.9,
+     "p90": 548.4,
+     "p99": 1426.1,
+     "mean": 349.3
+    },
+    "e2e_ms": {
+     "p50": 1185.7,
+     "p99": 2178.1
+    },
+    "prompt_tokens": 400905,
+    "cached_tokens": 235262,
+    "cache_hit_rate": 0.5868,
+    "routes": {
+     "load": 576
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 31.22,
+    "req_per_s": 18.45,
+    "ttft_ms": {
+     "p50": 351.8,
+     "p90": 791.4,
+     "p99": 1414.0,
+     "mean": 427.2
+    },
+    "e2e_ms": {
+     "p50": 1337.9,
+     "p99": 2473.2
+    },
+    "prompt_tokens": 401722,
+    "cached_tokens": 241929,
+    "cache_hit_rate": 0.6022,
+    "routes": {
+     "load": 576
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 33.81,
+    "req_per_s": 17.03,
+    "ttft_ms": {
+     "p50": 343.6,
+     "p90": 719.5,
+     "p99": 1407.4,
+     "mean": 414.7
+    },
+    "e2e_ms": {
+     "p50": 1432.7,
+     "p99": 2460.5
+    },
+    "prompt_tokens": 399060,
+    "cached_tokens": 233610,
+    "cache_hit_rate": 0.5854,
+    "routes": {
+     "load": 576
+    }
+   }
+  ],
+  "least_inflight": [
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 30.99,
+    "req_per_s": 18.59,
+    "ttft_ms": {
+     "p50": 532.7,
+     "p90": 1109.8,
+     "p99": 1466.2,
+     "mean": 599.6
+    },
+    "e2e_ms": {
+     "p50": 1352.7,
+     "p99": 2055.7
+    },
+    "prompt_tokens": 400905,
+    "cached_tokens": 254615,
+    "cache_hit_rate": 0.6351,
+    "routes": {
+     "load": 576
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 31.22,
+    "req_per_s": 18.45,
+    "ttft_ms": {
+     "p50": 508.1,
+     "p90": 999.5,
+     "p99": 1428.0,
+     "mean": 565.9
+    },
+    "e2e_ms": {
+     "p50": 1397.0,
+     "p99": 2001.6
+    },
+    "prompt_tokens": 401722,
+    "cached_tokens": 255800,
+    "cache_hit_rate": 0.6368,
+    "routes": {
+     "load": 576
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 32.14,
+    "req_per_s": 17.92,
+    "ttft_ms": {
+     "p50": 464.3,
+     "p90": 1001.7,
+     "p99": 1461.5,
+     "mean": 532.3
+    },
+    "e2e_ms": {
+     "p50": 1326.2,
+     "p99": 2152.5
+    },
+    "prompt_tokens": 399060,
+    "cached_tokens": 253836,
+    "cache_hit_rate": 0.6361,
+    "routes": {
+     "load": 576
+    }
+   }
+  ],
+  "p2c": [
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 33.52,
+    "req_per_s": 17.18,
+    "ttft_ms": {
+     "p50": 483.6,
+     "p90": 1035.5,
+     "p99": 1445.8,
+     "mean": 558.6
+    },
+    "e2e_ms": {
+     "p50": 1445.1,
+     "p99": 2557.3
+    },
+    "prompt_tokens": 400905,
+    "cached_tokens": 249204,
+    "cache_hit_rate": 0.6216,
+    "routes": {
+     "load": 576
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 32.08,
+    "req_per_s": 17.95,
+    "ttft_ms": {
+     "p50": 439.6,
+     "p90": 984.0,
+     "p99": 1436.4,
+     "mean": 528.9
+    },
+    "e2e_ms": {
+     "p50": 1380.4,
+     "p99": 2308.9
+    },
+    "prompt_tokens": 401722,
+    "cached_tokens": 254537,
+    "cache_hit_rate": 0.6336,
+    "routes": {
+     "load": 576
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 34.37,
+    "req_per_s": 16.76,
+    "ttft_ms": {
+     "p50": 449.4,
+     "p90": 969.4,
+     "p99": 1394.8,
+     "mean": 525.2
+    },
+    "e2e_ms": {
+     "p50": 1431.2,
+     "p99": 2346.7
+    },
+    "prompt_tokens": 399060,
+    "cached_tokens": 247103,
+    "cache_hit_rate": 0.6192,
+    "routes": {
+     "load": 576
+    }
+   }
+  ],
+  "cache_aware": [
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 26.35,
+    "req_per_s": 21.86,
+    "ttft_ms": {
+     "p50": 281.2,
+     "p90": 575.9,
+     "p99": 1412.7,
+     "mean": 344.2
+    },
+    "e2e_ms": {
+     "p50": 897.4,
+     "p99": 1979.6
+    },
+    "prompt_tokens": 400905,
+    "cached_tokens": 325942,
+    "cache_hit_rate": 0.813,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 572
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 24.79,
+    "req_per_s": 23.23,
+    "ttft_ms": {
+     "p50": 283.6,
+     "p90": 574.5,
+     "p99": 1387.8,
+     "mean": 347.5
+    },
+    "e2e_ms": {
+     "p50": 919.0,
+     "p99": 1887.4
+    },
+    "prompt_tokens": 401722,
+    "cached_tokens": 328434,
+    "cache_hit_rate": 0.8176,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 572
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 27.45,
+    "req_per_s": 20.98,
+    "ttft_ms": {
+     "p50": 261.9,
+     "p90": 1038.3,
+     "p99": 1618.8,
+     "mean": 400.8
+    },
+    "e2e_ms": {
+     "p50": 888.3,
+     "p99": 2128.7
+    },
+    "prompt_tokens": 399060,
+    "cached_tokens": 322580,
+    "cache_hit_rate": 0.8083,
+    "routes": {
+     "cache_miss": 8,
+     "cache_hit": 568
+    }
+   }
+  ],
+  "cache_aware@balance-abs=8": [
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 26.11,
+    "req_per_s": 22.06,
+    "ttft_ms": {
+     "p50": 310.7,
+     "p90": 582.9,
+     "p99": 1406.9,
+     "mean": 366.1
+    },
+    "e2e_ms": {
+     "p50": 999.1,
+     "p99": 1922.6
+    },
+    "prompt_tokens": 400905,
+    "cached_tokens": 322637,
+    "cache_hit_rate": 0.8048,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 545,
+     "imbalanced": 27
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 26.37,
+    "req_per_s": 21.84,
+    "ttft_ms": {
+     "p50": 309.3,
+     "p90": 645.8,
+     "p99": 1392.7,
+     "mean": 375.8
+    },
+    "e2e_ms": {
+     "p50": 1018.5,
+     "p99": 1866.3
+    },
+    "prompt_tokens": 401722,
+    "cached_tokens": 322539,
+    "cache_hit_rate": 0.8029,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 545,
+     "imbalanced": 27
+    }
+   },
+   {
+    "requests": 576,
+    "errors": 0,
+    "wall_s": 26.56,
+    "req_per_s": 21.69,
+    "ttft_ms": {
+     "p50": 292.7,
+     "p90": 590.0,
+     "p99": 1340.2,
+     "mean": 356.7
+    },
+    "e2e_ms": {
+     "p50": 1029.1,
+     "p99": 1933.6
+    },
+    "prompt_tokens": 399060,
+    "cached_tokens": 320401,
+    "cache_hit_rate": 0.8029,
+    "routes": {
+     "cache_miss": 4,
+     "cache_hit": 538,
+     "imbalanced": 34
+    }
+   }
+  ]
+ }
+}

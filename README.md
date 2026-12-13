@@ -10,7 +10,7 @@ limits, health checks and outlier ejection, safe retries, Stripe-style idempoten
 double-entry ledger of token usage backed by a checksummed write-ahead log.
 
 > Status: **Milestones 1–3 complete** (proxy core, cache-aware routing, reliability layer), plus benchmarks
-> against real llama.cpp servers and of the gateway's own overhead. All numbers below are measured; read
+> against real llama.cpp servers (on a GPU with a trained model, and on CPU) and of the gateway's own overhead. All numbers below are measured; read
 > each setup line before quoting them.
 
 ## Why
@@ -21,7 +21,47 @@ scatters a conversation's turns across replicas, so most turns re-compute the pr
 
 ## Benchmarks
 
-### Real llama.cpp replicas
+### Real llama.cpp replicas on a GPU (trained model)
+
+Four real `llama-server` replicas **sharing one NVIDIA RTX 2080 Ti** (11 GB) on IIIT Hyderabad's Ada cluster.
+llama.cpp `b13235` (commit `6790357`) built from source with CUDA 12.6. The model is Qwen2.5-1.5B-Instruct
+with trained weights, as a Q4_K_M GGUF. Each replica ran with `-ngl 99 -c 32768 -np 8` (8 slots of 4096
+tokens) and was restarted before every run. Workload: 32 concurrent users, 3 conversations × 6 turns each,
+4 shared system prompts, streaming. Medians of 3 runs; each run sent 576 requests, with 0 errors
+([report](results/m4_llamacpp_gpu.md), [raw data](results/m4_llamacpp_gpu.json),
+[setup record](results/m4_llamacpp_gpu_env.txt), [Slurm scripts](bench/ada/)):
+
+| Policy | TTFT p50 | TTFT p90 | TTFT p99 | Mean TTFT | Prompt-cache hit (llama.cpp `cache_n`) | Throughput |
+|---|---|---|---|---|---|---|
+| round_robin | 344 ms | 720 ms | 1414 ms | 415 ms | 58.7% | 18.45 req/s |
+| least_inflight | 508 ms | 1002 ms | 1462 ms | 566 ms | 63.6% | 18.45 req/s |
+| p2c | 449 ms | 984 ms | 1436 ms | 529 ms | 62.2% | 17.18 req/s |
+| **cache_aware (SGLang defaults)** | **281 ms** | **576 ms** | 1413 ms | **348 ms** | **81.3%** | **21.86 req/s** |
+| cache_aware, `--balance-abs 8` | 309 ms | 590 ms | 1393 ms | 366 ms | 80.3% | 21.84 req/s |
+
+What this shows, including what did not work:
+
+- **Cache-aware routing with SGLang's defaults was the best policy at the median.** Versus round-robin: p50
+  −18%, p90 −20%, mean −16%, and +18% throughput. The prompt-cache hit rate went from 59% to 81%.
+- **It did not improve the tail.** p99 was about 1.4 s under every policy, and the per-run p99 ranges
+  overlap. One likely cause is the start of each run, when all 32 users send an uncached first request to
+  four replicas on one GPU at the same moment. That is unverified: the load generator does not record
+  per-request timestamps.
+- **Setting `--balance-abs` to the slot count, which fixed cache-aware routing on CPU (below), did not help
+  here.** `--balance-abs 8` was chosen from `-np 8`, not swept. It sent 27–34 requests per run to the
+  least-loaded replica instead of the cached one, and came out slightly slower than the defaults at p50
+  (309 vs 281 ms) and mean (366 vs 348 ms). Its p99 is within run-to-run variance. With the defaults
+  (`balance_abs 32`), the imbalance rule never fired in these runs.
+- least_inflight and p2c were slower than round-robin at p50 (508 and 449 ms vs 344 ms), despite slightly
+  higher cache-hit rates. I have not investigated why. One possible factor: the replicas share one GPU,
+  so spreading requests evenly across replicas does not spread GPU work.
+
+**Caveats:** the four replicas share one GPU's compute and memory bandwidth, so they are not four
+independent servers. The gateway, replicas and load generator all ran on one node (16 cores allocated).
+The gateway's prefix index used its default capacity, not one sized to the replicas' KV cache.
+Each run took under 35 s, and the whole job used about 0.3 GPU-hours.
+
+### Real llama.cpp replicas on CPU (random-weight model)
 
 Two real `llama-server` replicas (llama.cpp built from source, CPU, one thread each), restarted before every
 run so each policy starts with cold caches; 8 concurrent users, 2 conversations × 4 turns, 4 shared system
@@ -53,8 +93,8 @@ What this shows, including what did not work:
 **Caveat:** the model is a 125M-parameter llama-architecture GGUF with *randomly initialised weights* and the
 real LLaMA tokenizer ([`tools/random_gguf.py`](tools/random_gguf.py)), because the benchmark VM could not
 download trained weights. The text it generates is noise; tokenization, prefill and decode cost, slot
-scheduling and llama.cpp's prompt-cache behaviour are real. All processes shared 2 vCPUs. A GPU run with a
-trained model is on the roadmap.
+scheduling and llama.cpp's prompt-cache behaviour are real. All processes shared 2 vCPUs. The GPU run above
+uses a trained model.
 
 ### Simulated replicas (larger pool)
 
@@ -97,7 +137,8 @@ Reproduce:
 ```bash
 python3 tools/bench_compare.py --name m2_multiturn_mock --repeats 3            # simulated
 python3 tools/bench_compare.py --name llamacpp --replicas 2 --model any \
-  --upstream-cmd "llama-server -m model.gguf --port {port} -c 16384 -np 4 -t 1"   # real llama.cpp
+  --upstream-cmd "llama-server -m model.gguf --port {port} -c 16384 -np 4 -t 1"   # real llama.cpp (CPU)
+sbatch bench/ada/bench.sbatch    # real llama.cpp on 1 GPU (Slurm; see bench/ada/README.md for setup)
 python3 tools/overhead_bench.py --name overhead                                 # gateway cost
 ```
 
@@ -188,6 +229,7 @@ cd build-asan && ctest --output-on-failure
 | `src/health.*` | probe thresholds and outlier ejection (pure state machine) |
 | `src/idempotency.*`, `src/wal.*`, `src/ledger.*` | idempotency store, write-ahead log, double-entry ledger |
 | `tools/` | mock model server, load generators, benchmark drivers, random-weight GGUF writer |
+| `bench/ada/` | Slurm scripts for the GPU benchmark on IIIT Hyderabad's Ada cluster |
 | `docs/DESIGN.md` | how each part works and why it was built that way |
 
 ## Roadmap
@@ -195,8 +237,8 @@ cd build-asan && ctest --output-on-failure
 - [x] **M1: streaming proxy core.** epoll event loop, HTTP/1.1, SSE relay, backpressure, cancellation, tests + sanitizers + CI
 - [x] **M2: cache-aware routing.** Radix-tree prefix index, cache-aware/p2c policies, client keep-alive and pipelining, prefix-caching mock, multi-turn benchmark harness
 - [x] **M3: reliability.** Tenant limits with reserve/settle token budgets, health checks and ejection, safe retries, idempotency keys, CRC-checked WAL feeding a double-entry ledger, `kill -9` fault-injection tests
-- [ ] **M4: performance.** Done: real llama.cpp benchmark (CPU), overhead benchmark vs LiteLLM. Next:
-  GPU benchmark with a trained model and more replicas, upstream connection pooling, `SO_REUSEPORT` multi-core
+- [ ] **M4: performance.** Done: real llama.cpp benchmarks (1 GPU with a trained model; CPU), overhead
+  benchmark vs LiteLLM. Next: replicas on separate GPUs, upstream connection pooling, `SO_REUSEPORT` multi-core
 
 [docs/DESIGN.md](docs/DESIGN.md) explains the architecture and the reasoning behind each choice, including
 known limitations.

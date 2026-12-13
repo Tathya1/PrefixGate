@@ -92,3 +92,8 @@ limiters, OpenAI's 429 / `Retry-After` conventions, and Envoy's health checking 
   the VM cannot download trained weights, Hugging Face Jobs needs a paid account). Default cache_aware lost
   to p2c; `--balance-abs 4` (replica slot count) won on p50/mean/p99. Overhead benchmark vs LiteLLM
   (`tools/overhead_bench.py`, mock `--concurrent`): PrefixGate < 1 ms p50 overhead, LiteLLM +23 ms at c=1.
+- 2026-12-13 (M4): GPU benchmark on IIIT Hyderabad's Ada cluster (`bench/ada/`). 4 llama-server replicas
+  (b13235, CUDA) share one RTX 2080 Ti, serving Qwen2.5-1.5B-Instruct Q4_K_M; 32 users. cache_aware with
+  the defaults: p50 -18% and +18% throughput vs round_robin, cache hit 59% -> 81%. p99 unchanged (~1.4 s
+  for all policies). `--balance-abs 8` (= -np, not swept) was slightly worse than the defaults. The first
+  Ada build exposed a GCC 11 false `-Wmaybe-uninitialized` under `-Werror` (fixed in 57ea4dd).
