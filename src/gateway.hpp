@@ -127,6 +127,10 @@ private:
         std::string capture;
         std::string capture_ctype;
         bool body_complete = false;  // the upstream body ended where its framing said it would
+        // While set, the final byte of the response is withheld from the client. A client that has the
+        // whole response may immediately retry or rely on it, so anything that must happen "before the
+        // client knows" (recording an idempotent result, later making it durable) happens first.
+        bool hold_tail = false;
 
         std::string to_upstream;
         std::size_t to_upstream_off = 0;
@@ -177,7 +181,7 @@ private:
                        std::vector<http::Header> extra = {});
     bool admit(Session* s);   // false if a rejection response was sent
     bool begin_idempotency(Session* s, std::string_view key);  // false if it already answered the client
-    void finish_idempotency(Session* s, bool response_delivered);
+    void finish_idempotency(Session* s, bool upstream_complete);
     void respond_raw(Session* s, int code, std::string response);
     void settle(Session* s);  // charge the tenant for an admitted request (idempotent)
     double now_s() const;

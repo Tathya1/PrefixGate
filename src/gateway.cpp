@@ -332,10 +332,10 @@ bool Gateway::begin_idempotency(Session* s, std::string_view key) {
     return false;
 }
 
-void Gateway::finish_idempotency(Session* s, bool response_delivered) {
+void Gateway::finish_idempotency(Session* s, bool upstream_complete) {
     if (!s->idem_active) return;
     s->idem_active = false;
-    const bool complete = response_delivered && s->up_head_done && s->up_eof && s->body_complete &&
+    const bool complete = upstream_complete && s->up_head_done && s->up_eof && s->body_complete &&
                           s->status_sent < 500 && s->capture_ok;
     if (complete) {
         idem_.complete(s->idem_scope, s->idem_key, StoredResponse{s->status_sent, s->capture_ctype, std::move(s->capture)},
@@ -418,9 +418,11 @@ void Gateway::respond_raw(Session* s, int code, std::string response) {
 }
 
 void Gateway::flush_client(Session* s) {
-    while (s->to_client_off < s->to_client.size()) {
-        ssize_t n = ::send(s->cfd, s->to_client.data() + s->to_client_off, s->to_client.size() - s->to_client_off,
-                           MSG_NOSIGNAL);
+    for (;;) {
+        std::size_t end = s->to_client.size();
+        if (s->hold_tail && end > s->to_client_off) --end;  // keep the last byte back
+        if (s->to_client_off >= end) break;
+        ssize_t n = ::send(s->cfd, s->to_client.data() + s->to_client_off, end - s->to_client_off, MSG_NOSIGNAL);
         if (n > 0) {
             s->to_client_off += static_cast<std::size_t>(n);
             s->bytes_to_client += static_cast<uint64_t>(n);
@@ -431,6 +433,13 @@ void Gateway::flush_client(Session* s) {
         if (n < 0 && errno == EINTR) continue;
         if (s->phase == Phase::kProxying) ++client_cancels_;
         close_session(s);  // EPIPE / ECONNRESET: client is gone
+        return;
+    }
+    if (s->to_client_off < s->to_client.size()) {  // only the withheld byte is left
+        if (s->upstream_paused) {
+            s->upstream_paused = false;
+            read_upstream(s);
+        }
         return;
     }
     s->to_client.clear();
@@ -446,7 +455,7 @@ void Gateway::flush_client(Session* s) {
 }
 
 void Gateway::finish_request(Session* s) {
-    finish_idempotency(s, /*response_delivered=*/s->phase == Phase::kProxying && s->up_eof);
+    finish_idempotency(s, false);  // no-ops if already done at upstream EOF
     settle(s);
     log_request(s);
     close_upstream(s);
@@ -739,6 +748,11 @@ void Gateway::on_upstream_eof(Session* s) {
             break;
     }
     if (!s->body_complete) s->keep_alive = false;
+    // The response is complete upstream: record the idempotent result and charge the tenant now, before
+    // the client receives the last byte (and can retry or move on).
+    finish_idempotency(s, /*upstream_complete=*/true);
+    settle(s);
+    s->hold_tail = false;
     flush_client(s);  // finishes the request once everything is delivered
 }
 
@@ -786,6 +800,7 @@ std::string Gateway::rewrite_response_head(Session& s, const http::ResponseHead&
         s.capture_chunked = s.framing == Framing::kChunked;
         s.capture_ctype = ctype;
         s.capture.clear();
+        s.hold_tail = true;  // the result must be recorded before the client can see the response end
     }
 
     std::string out;
